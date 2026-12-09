@@ -1,9 +1,10 @@
-import { InspectionRecord, SyntheticDatasetRecord } from '../types/metrology';
+import { DynamicRulesDataset, InspectionRecord, SyntheticDatasetRecord } from '../types/metrology';
 
 const DATASET_STORAGE_KEY = 'lm_pcc_active_dataset_v1';
 const INSPECTIONS_STORAGE_KEY = 'lm_pcc_recent_inspections_v1';
 const USER_ROLE_STORAGE_KEY = 'lm_pcc_user_role_v1';
 const QC_SESSION_STORAGE_KEY = 'lm_pcc_qc_station_session_v1';
+const RULES_STORAGE_KEY = 'lm_pcc_active_rules_dataset_v1';
 
 interface StoredDatasetPayload {
   sourceLabel: string;
@@ -61,6 +62,45 @@ export function clearPersistedDataset(): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     window.localStorage.removeItem(DATASET_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadPersistedRulesDataset(): DynamicRulesDataset | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(RULES_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DynamicRulesDataset>;
+    if (
+      !parsed ||
+      typeof parsed.version !== 'string' ||
+      !Array.isArray(parsed.rules) ||
+      !Array.isArray(parsed.penaltySchedule) ||
+      !Array.isArray(parsed.prohibitedIngredients)
+    ) {
+      return null;
+    }
+    return parsed as DynamicRulesDataset;
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistedRulesDataset(dataset: DynamicRulesDataset): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(RULES_STORAGE_KEY, JSON.stringify(dataset));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearPersistedRulesDataset(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(RULES_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
@@ -136,6 +176,7 @@ export function clearAllDemoStorage(): void {
     INSPECTIONS_STORAGE_KEY,
     USER_ROLE_STORAGE_KEY,
     QC_SESSION_STORAGE_KEY,
+    RULES_STORAGE_KEY,
   ];
   for (const key of keys) {
     try {

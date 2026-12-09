@@ -219,21 +219,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </span>
                 <Bell className="w-3.5 h-3.5 text-[#B45309]" />
               </div>
-              <div className="mt-2 flex items-baseline justify-between gap-2">
-                <span className="text-2xl font-bold font-mono tabular-nums text-[#16181D]">
-                  {kpiStats.alertsDispatched}
-                </span>
-                <span
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenAlerts();
-                  }}
-                  className="text-[11px] font-semibold text-[#1B3B6F] hover:underline"
-                >
-                  Open Desk →
-                </span>
-              </div>
             </button>
+            <div className="mt-2 flex items-baseline justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => toggleKpiFilter('ALERTS_DISPATCHED')}
+                className="text-2xl font-bold font-mono tabular-nums text-[#16181D] cursor-pointer"
+              >
+                {kpiStats.alertsDispatched}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenAlerts}
+                className="text-[11px] font-semibold text-[#1B3B6F] hover:underline cursor-pointer"
+              >
+                Open Desk →
+              </button>
+            </div>
           </div>
         </div>
 

@@ -19,19 +19,34 @@ import {
 import {
   ActivityEvent,
   DynamicRulesDataset,
+  ProhibitedIngredientRule,
   RuleReference,
 } from '../types/metrology';
+import { INITIAL_RULES_DATASET } from '../data/rulesData';
+import { extractApiErrorMessage, safeParseJson } from '../utils/safeFetchJson';
+
+interface RulebookAuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: 'inspector' | 'brand' | 'controller';
+  designation: string;
+}
 
 interface RulebookViewProps {
   rulesDataset: DynamicRulesDataset;
   onRulesUpdated: (updated: DynamicRulesDataset, activity?: ActivityEvent) => void;
   userRole: 'inspector' | 'brand' | 'controller';
+  authUser?: RulebookAuthUser | null;
+  onOpenAuthModal?: () => void;
 }
 
 export const RulebookView: React.FC<RulebookViewProps> = ({
   rulesDataset,
   onRulesUpdated,
   userRole,
+  authUser = null,
+  onOpenAuthModal,
 }) => {
   const [calcQuantity, setCalcQuantity] = useState<number>(250);
   const [calcUnit, setCalcUnit] = useState<'g' | 'kg' | 'ml' | 'l'>('g');
@@ -64,6 +79,11 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
   const [editFirstFine, setEditFirstFine] = useState<number>(25000);
   const [editSecondFine, setEditSecondFine] = useState<number>(50000);
 
+  const canMutateServerRules = authUser?.role === 'controller';
+  const canSyncGovtServer = Boolean(
+    authUser && (authUser.role === 'inspector' || authUser.role === 'controller')
+  );
+
   // Calculate required font size based on Rule 7 Schedule II (max of Quantity-based and PDP-Area-based)
   const getRequiredFontSize = (
     qty: number,
@@ -91,15 +111,50 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
 
   const calculatedMinMm = getRequiredFontSize(calcQuantity, calcUnit, calcPackageType, calcPdpArea);
 
+  const buildLocalAmendmentDataset = (
+    mutator: (draft: DynamicRulesDataset, nowIso: string) => string
+  ): { updated: DynamicRulesDataset; activity: ActivityEvent } => {
+    const nowIso = new Date().toISOString();
+    const draft: DynamicRulesDataset = JSON.parse(JSON.stringify(rulesDataset));
+    const changeDescription = mutator(draft, nowIso);
+    const versionSeq = nowIso.slice(11, 19).replace(/:/g, '');
+    draft.version = `LMPCR-2011.AMEND.${nowIso.slice(0, 10).replace(/-/g, '')}-${versionSeq.slice(0, 4)}`;
+    draft.lastSyncedAt = nowIso;
+    draft.syncStatus = 'MANUAL_AMENDMENT';
+    draft.syncAuthorityNote = `Live regulatory amendment active in Demo Sandbox: ${changeDescription}`;
+    const activity: ActivityEvent = {
+      id: `ACT-RULES-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      type: 'RULES_UPDATED',
+      timestamp: nowIso,
+      inspectionId: draft.version,
+      productName: `Ruleset ${draft.version}`,
+      brandName: 'Demo Sandbox Amendment Engine',
+      actor: userRole === 'controller' ? 'State Controller (Demo)' : 'Legal Metrology Officer (Demo)',
+      title: 'Live Government Rule Amendment Applied (Demo Sandbox)',
+      description: changeDescription,
+    };
+    return { updated: draft, activity };
+  };
+
   const handleLiveGovtSync = async () => {
-    setIsSyncing(true);
     setSyncError(null);
     setSyncMessage(null);
+    if (!canSyncGovtServer) {
+      setSyncError(
+        authUser
+          ? 'Live Government Gazette grounding requires Inspector or Controller privileges.'
+          : 'Officer sign-in required for live Government Gazette search grounding. Click "Officer Sign-In" to authenticate.'
+      );
+      if (!authUser) onOpenAuthModal?.();
+      return;
+    }
+
+    setIsSyncing(true);
     try {
       const res = await fetch('/api/rules/sync', { method: 'POST', credentials: 'include' });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Server responded with ${res.status}`);
+      const data = await safeParseJson<Record<string, any>>(res);
+      if (!res.ok || !data) {
+        throw new Error(extractApiErrorMessage(res, data, `Server responded with ${res.status}`));
       }
       if (data.rulesDataset) {
         onRulesUpdated(data.rulesDataset, data.activity);
@@ -119,11 +174,37 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
   const handleResetBaseline = async () => {
     setSyncError(null);
     setSyncMessage(null);
+    if (authUser && !canMutateServerRules) {
+      setSyncError('Server ruleset baseline reset requires Controller role credentials.');
+      return;
+    }
+
+    if (!canMutateServerRules) {
+      const baseline: DynamicRulesDataset = JSON.parse(JSON.stringify(INITIAL_RULES_DATASET));
+      const nowIso = new Date().toISOString();
+      const activity: ActivityEvent = {
+        id: `ACT-RULES-RST-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        type: 'RULES_UPDATED',
+        timestamp: nowIso,
+        inspectionId: baseline.version,
+        productName: `Ruleset ${baseline.version}`,
+        brandName: 'Statutory Baseline Restored (Demo)',
+        actor: 'Demo Sandbox Administrator',
+        title: 'Rules Dataset Restored to Verified 2026 Baseline',
+        description: baseline.syncAuthorityNote,
+      };
+      onRulesUpdated(baseline, activity);
+      setSyncMessage('Rules dataset restored to verified 2026 Indian statutory baseline.');
+      return;
+    }
+
     try {
       const res = await fetch('/api/rules/reset', { method: 'POST', credentials: 'include' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `Server responded with ${res.status}`);
-      if (res.ok && data.rulesDataset) {
+      const data = await safeParseJson<Record<string, any>>(res);
+      if (!res.ok || !data) {
+        throw new Error(extractApiErrorMessage(res, data, `Server responded with ${res.status}`));
+      }
+      if (data.rulesDataset) {
         onRulesUpdated(data.rulesDataset, data.activity);
         setSyncMessage('Rules dataset restored to verified 2026 Indian statutory baseline.');
       }
@@ -145,8 +226,37 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
 
   const handleSaveRuleAmendment = async () => {
     if (!editingRuleCode) return;
-    setIsSavingAmendment(true);
     setSyncError(null);
+    setSyncMessage(null);
+
+    if (authUser && !canMutateServerRules) {
+      setSyncError('Server rule amendments require Controller sign-in.');
+      return;
+    }
+
+    if (!canMutateServerRules) {
+      const { updated, activity } = buildLocalAmendmentDataset((draft, nowIso) => {
+        const idx = draft.rules.findIndex((r) => r.code === editingRuleCode);
+        if (idx >= 0) {
+          draft.rules[idx] = {
+            ...draft.rules[idx],
+            ...editRuleForm,
+            lastUpdated: nowIso,
+            isAmendedRecently: true,
+          };
+          return `Amended ${draft.rules[idx].code} (${draft.rules[idx].amendmentReference})`;
+        }
+        return `Amended ${editingRuleCode}`;
+      });
+      onRulesUpdated(updated, activity);
+      setEditingRuleCode(null);
+      setSyncMessage(
+        `Amendment applied locally for ${editingRuleCode} (Demo Sandbox). All scans & reports now enforce this rule.`
+      );
+      return;
+    }
+
+    setIsSavingAmendment(true);
     try {
       const res = await fetch('/api/rules/rule', {
         method: 'PUT',
@@ -161,8 +271,8 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
           },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update rule.');
+      const data = await safeParseJson<Record<string, any>>(res);
+      if (!res.ok || !data) throw new Error(extractApiErrorMessage(res, data, 'Failed to update rule.'));
       onRulesUpdated(data.rulesDataset, data.activity);
       setEditingRuleCode(null);
       setSyncMessage(`Live amendment enacted for ${editingRuleCode}. All scans & reports now enforce this rule immediately.`);
@@ -176,8 +286,56 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
   const handleAddProhibitedIngredient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newIngredientName.trim() || !newIngredientKeywords.trim()) return;
-    setIsSavingAmendment(true);
     setSyncError(null);
+    setSyncMessage(null);
+
+    if (authUser && !canMutateServerRules) {
+      setSyncError('Server prohibited ingredient enactments require Controller sign-in.');
+      return;
+    }
+
+    const keywordsList = newIngredientKeywords
+      .split(',')
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+    const fineVal = Number(newIngredientFine) || 50000;
+    const cleanName = newIngredientName.trim();
+
+    if (!canMutateServerRules) {
+      const { updated, activity } = buildLocalAmendmentDataset((draft, nowIso) => {
+        const newRule: ProhibitedIngredientRule = {
+          id: `ING-AMEND-${Date.now()}`,
+          name: cleanName,
+          keywords: keywordsList,
+          category: 'BANNED_SUBSTANCE',
+          whyIllegal:
+            newIngredientReason.trim() ||
+            'Prohibited under latest Government of India food/cosmetic safety notification.',
+          statutoryViolation: newIngredientStatute.trim(),
+          fineInr: fineVal,
+          severity: 'CRITICAL',
+          remediationSuggestion:
+            newIngredientRemediation.trim() ||
+            'Eliminate prohibited additive and reformulate with FSSAI-approved natural extracts.',
+          amendmentReference: `Demo Gazette Amendment ${nowIso.slice(0, 10)}`,
+          active: true,
+        };
+        draft.prohibitedIngredients.unshift(newRule);
+        return `Enacted prohibited substance rule: ${newRule.name} (Fine ₹${newRule.fineInr.toLocaleString('en-IN')})`;
+      });
+      onRulesUpdated(updated, activity);
+      setShowAddIngredient(false);
+      setNewIngredientName('');
+      setNewIngredientKeywords('');
+      setNewIngredientReason('');
+      setNewIngredientRemediation('');
+      setSyncMessage(
+        `New prohibited substance rule enacted in Demo Sandbox (${cleanName}). Active immediately across scanner & ingredient checker.`
+      );
+      return;
+    }
+
+    setIsSavingAmendment(true);
     try {
       const res = await fetch('/api/rules/rule', {
         method: 'PUT',
@@ -187,12 +345,9 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
           targetType: 'ingredient',
           officerName: 'FSSAI & Legal Metrology Joint Directive',
           payload: {
-            name: newIngredientName.trim(),
-            keywords: newIngredientKeywords
-              .split(',')
-              .map((k) => k.trim().toLowerCase())
-              .filter(Boolean),
-            fineInr: Number(newIngredientFine) || 50000,
+            name: cleanName,
+            keywords: keywordsList,
+            fineInr: fineVal,
             whyIllegal:
               newIngredientReason.trim() ||
               'Prohibited under latest Government of India food/cosmetic safety notification.',
@@ -203,8 +358,8 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
           },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to enact ingredient rule.');
+      const data = await safeParseJson<Record<string, any>>(res);
+      if (!res.ok || !data) throw new Error(extractApiErrorMessage(res, data, 'Failed to enact ingredient rule.'));
       onRulesUpdated(data.rulesDataset, data.activity);
       setShowAddIngredient(false);
       setNewIngredientName('');
@@ -212,7 +367,7 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
       setNewIngredientReason('');
       setNewIngredientRemediation('');
       setSyncMessage(
-        `New prohibited substance rule enacted in real time (${newIngredientName.trim()}). Active immediately across scanner & ingredient checker.`
+        `New prohibited substance rule enacted in real time (${cleanName}). Active immediately across scanner & ingredient checker.`
       );
     } catch (err: any) {
       setSyncError(err?.message || 'Failed to enact ingredient ban.');
@@ -222,6 +377,29 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
   };
 
   const handleToggleIngredientRule = async (id: string, currentActive: boolean) => {
+    setSyncError(null);
+    setSyncMessage(null);
+    if (authUser && !canMutateServerRules) {
+      setSyncError('Toggling server prohibited ingredient rules requires Controller sign-in.');
+      return;
+    }
+
+    if (!canMutateServerRules) {
+      const { updated, activity } = buildLocalAmendmentDataset((draft) => {
+        const idx = draft.prohibitedIngredients.findIndex((i) => i.id === id);
+        if (idx >= 0) {
+          draft.prohibitedIngredients[idx] = {
+            ...draft.prohibitedIngredients[idx],
+            active: !currentActive,
+          };
+          return `${!currentActive ? 'Enabled' : 'Disabled'} prohibited substance rule: ${draft.prohibitedIngredients[idx].name}`;
+        }
+        return `Updated prohibited substance ${id}`;
+      });
+      onRulesUpdated(updated, activity);
+      return;
+    }
+
     try {
       const res = await fetch('/api/rules/rule', {
         method: 'PUT',
@@ -232,8 +410,8 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
           payload: { id, active: !currentActive },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to toggle rule.');
+      const data = await safeParseJson<Record<string, any>>(res);
+      if (!res.ok || !data) throw new Error(extractApiErrorMessage(res, data, 'Failed to toggle rule.'));
       if (data.rulesDataset) {
         onRulesUpdated(data.rulesDataset, data.activity);
       }
@@ -243,6 +421,34 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
   };
 
   const handleSavePenaltyEdit = async (offenceCode: string) => {
+    setSyncError(null);
+    setSyncMessage(null);
+    if (authUser && !canMutateServerRules) {
+      setSyncError('Updating server penalty slabs requires Controller sign-in.');
+      return;
+    }
+
+    const firstFine = Number(editFirstFine) || 25000;
+    const secondFine = Number(editSecondFine) || 50000;
+
+    if (!canMutateServerRules) {
+      const { updated, activity } = buildLocalAmendmentDataset((draft) => {
+        const idx = draft.penaltySchedule.findIndex((p) => p.offenceCode === offenceCode);
+        if (idx >= 0) {
+          draft.penaltySchedule[idx] = {
+            ...draft.penaltySchedule[idx],
+            firstOffenceFineInr: firstFine,
+            secondOffenceFineInr: secondFine,
+          };
+        }
+        return `Updated penalty slab ${offenceCode}: 1st Offence ₹${firstFine.toLocaleString('en-IN')}`;
+      });
+      onRulesUpdated(updated, activity);
+      setEditingPenaltyCode(null);
+      setSyncMessage(`Updated statutory penalty slab ${offenceCode} in Demo Sandbox. Scanner fines updated.`);
+      return;
+    }
+
     setIsSavingAmendment(true);
     try {
       const res = await fetch('/api/rules/rule', {
@@ -253,13 +459,13 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
           targetType: 'penalty',
           payload: {
             offenceCode,
-            firstOffenceFineInr: Number(editFirstFine) || 25000,
-            secondOffenceFineInr: Number(editSecondFine) || 50000,
+            firstOffenceFineInr: firstFine,
+            secondOffenceFineInr: secondFine,
           },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update penalty.');
+      const data = await safeParseJson<Record<string, any>>(res);
+      if (!res.ok || !data) throw new Error(extractApiErrorMessage(res, data, 'Failed to update penalty.'));
       onRulesUpdated(data.rulesDataset, data.activity);
       setEditingPenaltyCode(null);
       setSyncMessage(`Updated statutory penalty slab ${offenceCode} in real time.`);
@@ -752,6 +958,7 @@ export const RulebookView: React.FC<RulebookViewProps> = ({
               </button>
               <button
                 type="submit"
+                onClick={handleAddProhibitedIngredient}
                 disabled={isSavingAmendment}
                 className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded font-bold cursor-pointer disabled:opacity-50"
               >

@@ -188,6 +188,105 @@ export function getActivePenaltyFine(
   return match ? match.firstOffenceFineInr : fallbackInr;
 }
 
+export interface ParsedNetQuantityMeasurement {
+  value: number;
+  unit: string;
+  baseGramsOrMl: number;
+  dimension: 'mass' | 'volume' | 'count';
+}
+
+export function parseNetQuantityMeasurement(
+  text: string | null | undefined
+): ParsedNetQuantityMeasurement | null {
+  if (!text) return null;
+  const match = text.match(/(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|ml|mls|l|ltr|ltrs|n|u|pcs|pieces|nos|units)\b/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const rawUnit = match[2].toLowerCase();
+  if (rawUnit === 'kg' || rawUnit === 'kgs') {
+    return { value, unit: 'kg', baseGramsOrMl: value * 1000, dimension: 'mass' };
+  }
+  if (rawUnit === 'g' || rawUnit === 'gm' || rawUnit === 'gms') {
+    return { value, unit: 'g', baseGramsOrMl: value, dimension: 'mass' };
+  }
+  if (rawUnit === 'l' || rawUnit === 'ltr' || rawUnit === 'ltrs') {
+    return { value, unit: 'l', baseGramsOrMl: value * 1000, dimension: 'volume' };
+  }
+  if (rawUnit === 'ml' || rawUnit === 'mls') {
+    return { value, unit: 'ml', baseGramsOrMl: value, dimension: 'volume' };
+  }
+  return { value, unit: rawUnit, baseGramsOrMl: value, dimension: 'count' };
+}
+
+export function getScheduleIIMinFontHeightMm(
+  netQuantityText: string | null | undefined,
+  options?: { pdpAreaCm2?: number | null; isMoulded?: boolean }
+): number | null {
+  const isMoulded = Boolean(options?.isMoulded);
+  let qtyMin: number | null = null;
+  const parsed = parseNetQuantityMeasurement(netQuantityText);
+  if (parsed && (parsed.dimension === 'mass' || parsed.dimension === 'volume')) {
+    const base = parsed.baseGramsOrMl;
+    if (base <= 50) qtyMin = isMoulded ? 2.0 : 1.0;
+    else if (base <= 200) qtyMin = isMoulded ? 4.0 : 2.0;
+    else if (base <= 1000) qtyMin = isMoulded ? 6.0 : 4.0;
+    else qtyMin = 6.0;
+  }
+
+  let areaMin: number | null = null;
+  if (typeof options?.pdpAreaCm2 === 'number' && options.pdpAreaCm2 > 0) {
+    const area = options.pdpAreaCm2;
+    if (area <= 50) areaMin = isMoulded ? 2.0 : 1.0;
+    else if (area <= 100) areaMin = isMoulded ? 4.0 : 2.0;
+    else if (area <= 500) areaMin = isMoulded ? 6.0 : 4.0;
+    else areaMin = 6.0;
+  }
+
+  if (qtyMin !== null && areaMin !== null) return Math.max(qtyMin, areaMin);
+  return qtyMin ?? areaMin;
+}
+
+export function parseMrpAmount(text: string | null | undefined): number | null {
+  if (!text) return null;
+  const cleaned = text.replace(/,/g, '');
+  const match = cleaned.match(
+    /(?:₹|rs\.?|r\.s\.?|inr|1nr|i\.n\.r\.?|m\.?r\.?p\.?)\s*[:\/-]?\s*(\d+(?:\.\d{1,2})?)|\b(\d+(?:\.\d{1,2})?)\s*\/-/i
+  );
+  if (!match) return null;
+  const num = Number(match[1] || match[2]);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+export interface ParsedUnitSalePrice {
+  amount: number;
+  unit: 'g' | 'kg' | 'ml' | 'l' | 'other';
+  rawUnit: string;
+  dimension: 'mass' | 'volume' | 'count' | 'other';
+}
+
+export function parseUnitSalePrice(text: string | null | undefined): ParsedUnitSalePrice | null {
+  if (!text) return null;
+  const cleaned = text.replace(/,/g, '');
+  const match = cleaned.match(
+    /(?:₹|rs\.?|inr|1nr)\s*(\d+(?:\.\d{1,4})?)\s*(?:\/|\bper\s+)\s*(kg|g|mg|ml|l|m|cm|piece|unit|n)\b/i
+  );
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount < 0) return null;
+  const rawUnit = match[2].toLowerCase();
+  if (rawUnit === 'g') return { amount, unit: 'g', rawUnit, dimension: 'mass' };
+  if (rawUnit === 'kg') return { amount, unit: 'kg', rawUnit, dimension: 'mass' };
+  if (rawUnit === 'ml') return { amount, unit: 'ml', rawUnit, dimension: 'volume' };
+  if (rawUnit === 'l') return { amount, unit: 'l', rawUnit, dimension: 'volume' };
+  return {
+    amount,
+    unit: 'other',
+    rawUnit,
+    dimension: rawUnit === 'n' || rawUnit === 'piece' || rawUnit === 'unit' ? 'count' : 'other',
+  };
+}
+
 export function evaluateDeclarationDeterministically(
   rawDecl: {
     id?: string;
@@ -239,12 +338,28 @@ export function evaluateDeclarationDeterministically(
   let legalImplication: string | undefined;
 
   if (code.includes('6(1)(c)') || code.includes('rule 12')) {
-    if (/\b(gms|kgs|mls|ltrs|grammes|grams|gm)\b\.?/i.test(normalizedSpaceText)) {
+    const hasNonStandardAbbrev =
+      /\b(?:gms|kgs|mls|ltr|ltrs|litre|litres|grammes?|grams?|gm)\b\.?/i.test(normalizedSpaceText);
+    const hasTrailingDot =
+      /(?:\d|\s)(?:g|kg|mg|ml|l)\.(?=\s|$|[,;)\/])/i.test(normalizedSpaceText);
+    const hasDisallowedUppercaseSymbol =
+      /\b\d+(?:\.\d+)?\s*(?:Kg|KG|Gm|GM|Kgs|Gms|Ml|ML|Mls|MLS|Mg|MG|Ltr|LTR)\b/.test(
+        normalizedSpaceText
+      );
+
+    if (hasNonStandardAbbrev || hasTrailingDot || hasDisallowedUppercaseSymbol) {
       status = 'NON_COMPLIANT';
-      violationReason =
-        'Illegal use of non-standard symbol ("gms"/"kgs"/"mls") instead of mandatory SI unit ("g", "kg", "ml", "l") under Rule 12.';
+      violationReason = hasTrailingDot
+        ? 'Illegal trailing period after SI unit symbol (e.g., "ml.", "Kg.", "g.") — prohibited under Rule 12.'
+        : hasDisallowedUppercaseSymbol
+        ? 'Improper capitalization of SI metric unit ("Kgs"/"KG"/"GM"/"ML") — mandatory Rule 12 symbols are lowercase ("g", "kg", "ml" / "mL", "L" / "l").'
+        : 'Illegal use of non-standard unit abbreviation ("gms"/"kgs"/"ltr") instead of mandatory SI unit ("g", "kg", "ml", "l") under Rule 12.';
       legalImplication = 'Offence under Section 36(1) for non-standard quantity declaration.';
-    } else if (!/\d+(?:\.\d+)?\s*(?:g|kg|ml|l|ltr|n|u|cm|m|pcs|pieces|nos|units)\b\.?/i.test(normalizedSpaceText)) {
+    } else if (
+      !/\d+(?:\.\d+)?\s*(?:g|kg|mg|ml|l|n|u|cm|m|mm|pcs|pieces|nos|units)(?=\s|$|[,;)\/])/i.test(
+        normalizedSpaceText
+      )
+    ) {
       status = 'WARNING';
       violationReason =
         'Numeric value or standard SI unit symbol (g, kg, ml, l, N) not clearly formatted.';
@@ -272,12 +387,26 @@ export function evaluateDeclarationDeterministically(
       violationReason = 'Phrase "(inclusive of all taxes)" is missing or abbreviated improperly.';
     }
   } else if (code.includes('6(1)(da)')) {
-    if (
-      !/(?:₹|rs\.?|inr|1nr)\s*[\d.]+\s*\/\s*(?:g|kg|ml|l|piece|unit|n)/i.test(normalizedSpaceText)
+    const hasBadUspUnit =
+      /(?:\/|\bper\s+)\s*(?:gms|kgs|mls|ltrs?|litres?|grams?|gm)\b\.?/i.test(
+        normalizedSpaceText
+      ) ||
+      /(?:\/|\bper\s+)\s*(?:g|kg|mg|ml|l)\.(?=\s|$|[,;)\/])/i.test(normalizedSpaceText) ||
+      /(?:\/|\bper\s+)\s*(?:Kg|KG|Gm|GM|Kgs|Gms|Ml|ML)\b/.test(normalizedSpaceText);
+
+    if (hasBadUspUnit) {
+      status = 'NON_COMPLIANT';
+      violationReason =
+        'Unit Sale Price uses a prohibited/non-standard unit denominator under Rule 6(1)(da) & Rule 12 (use "₹/g", "₹/kg", "₹/ml", or "₹/L").';
+      legalImplication = 'Offence under Section 36(1) for non-standard USP unit.';
+    } else if (
+      !/(?:₹|rs\.?|inr|1nr)\s*[\d,]+(?:\.\d+)?\s*(?:\/|\bper\s+)\s*(?:kg|g|mg|ml|l|m|cm|piece|unit|n)\b(?!\s*ms)/i.test(
+        normalizedSpaceText
+      )
     ) {
       status = 'WARNING';
       violationReason =
-        'Unit Sale Price should follow format "₹ xx.xx / g" or "₹ xx.xx / kg" rounded to 2 decimal places.';
+        'Unit Sale Price should follow format "₹ xx.xx / g" (or "per g") or "₹ xx.xx / kg" rounded to 2 decimal places.';
     }
   } else if (code.includes('6(1)(d)')) {
     const hasStructuredDate =
@@ -326,8 +455,12 @@ export function evaluateDeclarationDeterministically(
   if (estFont !== null && minFont !== null && estFont > 0 && estFont < minFont) {
     fontCompliant = false;
     if (status === 'COMPLIANT') {
-      status = 'WARNING';
+      status = estFont < minFont * 0.75 ? 'NON_COMPLIANT' : 'WARNING';
       violationReason = `Estimated font height (${estFont} mm) is below required minimum (${minFont} mm) under Rule 7 & Schedule II.`;
+      if (status === 'NON_COMPLIANT') {
+        legalImplication =
+          'Non-compliant Principal Display Panel typography under Rule 7 & Section 36(1).';
+      }
     }
   }
 
@@ -592,6 +725,117 @@ export function findMissingRequiredDeclarations(declarations: DeclarationItem[])
   return missing;
 }
 
+export function applyCrossDeclarationRules(
+  declarations: DeclarationItem[]
+): DeclarationItem[] {
+  const netQtyDecl = declarations.find(
+    (d) => d.ruleCode.toLowerCase().includes('6(1)(c)') && d.isDetected
+  );
+  const mrpDecl = declarations.find(
+    (d) => d.ruleCode.toLowerCase().includes('6(1)(e)') && d.isDetected
+  );
+  const netQtyParsed = parseNetQuantityMeasurement(netQtyDecl?.extractedText);
+  const mrpAmount = parseMrpAmount(mrpDecl?.extractedText);
+  const schedule2MinFont = getScheduleIIMinFontHeightMm(netQtyDecl?.extractedText);
+
+  return declarations.map((dec) => {
+    let next = { ...dec };
+    const code = next.ruleCode.toLowerCase();
+
+    // Backfill Rule 7 Schedule II minimum font height when omitted, and validate estimated font height
+    if (next.minFontSizeRequiredMm === null && schedule2MinFont !== null) {
+      next.minFontSizeRequiredMm = schedule2MinFont;
+      const estimatedMm = next.fontSizeMmEstimated;
+      if (
+        typeof estimatedMm === 'number' &&
+        estimatedMm > 0 &&
+        estimatedMm < schedule2MinFont
+      ) {
+        next.fontCompliant = false;
+        if (next.status === 'COMPLIANT') {
+          next.status =
+            estimatedMm < schedule2MinFont * 0.75 ? 'NON_COMPLIANT' : 'WARNING';
+          next.violationReason = `Estimated font height (${estimatedMm} mm) is below Schedule II minimum (${schedule2MinFont} mm) for ${netQtyDecl?.extractedText}.`;
+          if (next.status === 'NON_COMPLIANT') {
+            next.legalImplication =
+              'Non-compliant Principal Display Panel typography under Rule 7 & Section 36(1).';
+          }
+        }
+      }
+    }
+
+    // Rule 6(1)(da) Unit Sale Price denominator & MRP/NetQty arithmetic cross-check
+    if (
+      code.includes('6(1)(da)') &&
+      next.isDetected &&
+      next.extractedText &&
+      next.status !== 'NON_COMPLIANT' &&
+      netQtyParsed &&
+      (netQtyParsed.dimension === 'mass' || netQtyParsed.dimension === 'volume')
+    ) {
+      const uspParsed = parseUnitSalePrice(next.extractedText);
+      if (uspParsed && (uspParsed.dimension === 'mass' || uspParsed.dimension === 'volume')) {
+        if (uspParsed.dimension !== netQtyParsed.dimension) {
+          next.status = 'NON_COMPLIANT';
+          next.violationReason = `Unit Sale Price unit (${uspParsed.rawUnit}) conflicts with Net Quantity dimension (${netQtyParsed.unit}) under Rule 6(1)(da).`;
+          next.legalImplication = 'Violation of Rule 6(1)(da) USP declaration under Section 36(1).';
+          return next;
+        }
+
+        const isSmallPack = netQtyParsed.baseGramsOrMl < 1000;
+        if (netQtyParsed.dimension === 'mass') {
+          if (isSmallPack && uspParsed.unit === 'kg') {
+            next.status = 'NON_COMPLIANT';
+            next.violationReason = `Invalid USP denominator under Rule 6(1)(da): packages < 1 kg (${netQtyParsed.value} ${netQtyParsed.unit}) must declare Unit Sale Price per gram (₹/g), not per kg.`;
+            next.legalImplication =
+              'Breach of G.S.R. 779(E) Rule 6(1)(da) denominator rule under Section 36(1).';
+            return next;
+          }
+          if (!isSmallPack && uspParsed.unit === 'g') {
+            next.status = 'NON_COMPLIANT';
+            next.violationReason = `Invalid USP denominator under Rule 6(1)(da): packages ≥ 1 kg (${netQtyParsed.value} ${netQtyParsed.unit}) must declare Unit Sale Price per kilogram (₹/kg), not per g.`;
+            next.legalImplication =
+              'Breach of G.S.R. 779(E) Rule 6(1)(da) denominator rule under Section 36(1).';
+            return next;
+          }
+        } else if (netQtyParsed.dimension === 'volume') {
+          if (isSmallPack && uspParsed.unit === 'l') {
+            next.status = 'NON_COMPLIANT';
+            next.violationReason = `Invalid USP denominator under Rule 6(1)(da): packages < 1 L (${netQtyParsed.value} ${netQtyParsed.unit}) must declare Unit Sale Price per millilitre (₹/ml), not per L.`;
+            next.legalImplication =
+              'Breach of G.S.R. 779(E) Rule 6(1)(da) denominator rule under Section 36(1).';
+            return next;
+          }
+          if (!isSmallPack && uspParsed.unit === 'ml') {
+            next.status = 'NON_COMPLIANT';
+            next.violationReason = `Invalid USP denominator under Rule 6(1)(da): packages ≥ 1 L (${netQtyParsed.value} ${netQtyParsed.unit}) must declare Unit Sale Price per litre (₹/L), not per ml.`;
+            next.legalImplication =
+              'Breach of G.S.R. 779(E) Rule 6(1)(da) denominator rule under Section 36(1).';
+            return next;
+          }
+        }
+
+        if (mrpAmount !== null && mrpAmount > 0 && netQtyParsed.baseGramsOrMl > 0) {
+          const divisor =
+            uspParsed.unit === 'g' || uspParsed.unit === 'ml'
+              ? netQtyParsed.baseGramsOrMl
+              : netQtyParsed.baseGramsOrMl / 1000;
+          const expectedUsp = mrpAmount / divisor;
+          const tolerance = Math.max(0.05, expectedUsp * 0.03);
+          if (Math.abs(uspParsed.amount - expectedUsp) > tolerance) {
+            next.status = 'NON_COMPLIANT';
+            next.violationReason = `Unit Sale Price arithmetic mismatch under Rule 6(1)(da): declared ₹${uspParsed.amount.toFixed(2)}/${uspParsed.unit} diverges from MRP ₹${mrpAmount.toFixed(2)} ÷ ${netQtyParsed.value} ${netQtyParsed.unit} (expected ₹${expectedUsp.toFixed(2)}/${uspParsed.unit}).`;
+            next.legalImplication =
+              'Misleading Unit Sale Price calculation under Rule 6(1)(da) & Section 36(1).';
+          }
+        }
+      }
+    }
+
+    return next;
+  });
+}
+
 export function computeDeterministicComplianceResult(params: {
   declarations: DeclarationItem[];
   ingredientAnalysis: IngredientAnalysis;
@@ -607,7 +851,8 @@ export function computeDeterministicComplianceResult(params: {
   potentialFineInr: number;
   applicableSections: string[];
 } {
-  const { declarations, ingredientAnalysis, rulesDataset } = params;
+  const { declarations: rawDeclarations, ingredientAnalysis, rulesDataset } = params;
+  const declarations = applyCrossDeclarationRules(rawDeclarations);
   const missingRequiredRules = findMissingRequiredDeclarations(declarations);
   const isIncomplete = declarations.length === 0 || missingRequiredRules.length > 0;
 
@@ -618,8 +863,17 @@ export function computeDeterministicComplianceResult(params: {
   const ingredientViolations = ingredientAnalysis.flaggedIngredients.length;
   const violationsCount = declViolations + ingredientViolations;
 
+  const hasMrpViolation = declarations.some(
+    (d) => d.status === 'NON_COMPLIANT' && d.ruleCode.toLowerCase().includes('6(1)(e)')
+  );
   const sec36FirstFine = getActivePenaltyFine(rulesDataset, 'SEC-36-1', 25000);
-  const baseFine = declViolations > 0 ? sec36FirstFine : 0;
+  const sec18MrpFine = getActivePenaltyFine(rulesDataset, 'SEC-18-MRP', sec36FirstFine);
+  const baseFine =
+    declViolations > 0
+      ? hasMrpViolation
+        ? Math.max(sec36FirstFine, sec18MrpFine)
+        : sec36FirstFine
+      : 0;
   const potentialFineInr = baseFine + ingredientAnalysis.totalIngredientFineInr;
 
   const sections = new Set<string>();

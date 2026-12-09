@@ -10,6 +10,7 @@ import {
   QrLabelConsistencyCheck,
 } from '../types/conveyor';
 import type { DecodedSymbologyResult } from './barcodeScanner';
+import { getActivePenaltyFine } from './scanEngine';
 
 interface QrRectCacheEntry {
   size: number;
@@ -499,9 +500,8 @@ export function evaluateConveyorFrame(
   }
 
   const nowIso = new Date().toISOString();
-  const sec36Fine =
-    rulesDataset.penaltySchedule.find((p) => p.offenceCode === 'SEC-36-1')?.firstOffenceFineInr ||
-    25000;
+  const sec36Fine = getActivePenaltyFine(rulesDataset, 'SEC-36-1', 25000);
+  const sec18MrpFine = getActivePenaltyFine(rulesDataset, 'SEC-18-MRP', sec36Fine);
 
   if (detectedFaultCode) {
     const faultMap: Record<
@@ -752,7 +752,11 @@ export function evaluateConveyorFrame(
     enforcementStatus: isViolation ? 'PENDING_REVIEW' : 'CLOSED',
     violationsCount,
     warningsCount: 0,
-    potentialFineInr: isViolation ? sec36Fine : 0,
+    potentialFineInr: isViolation
+      ? violationsMap.has('Rule 6(1)(e)')
+        ? Math.max(sec36Fine, sec18MrpFine)
+        : sec36Fine
+      : 0,
     applicableSections: isViolation ? ['Section 18', 'Section 36(1) (Jan Vishwas Act, 2023)'] : [],
     source: 'MANUAL',
     modelName: null,
@@ -997,9 +1001,8 @@ export function evaluateRealCameraConveyorFrame(params: {
   } = params;
 
   const nowIso = new Date().toISOString();
-  const sec36Fine =
-    rulesDataset.penaltySchedule.find((p) => p.offenceCode === 'SEC-36-1')?.firstOffenceFineInr ||
-    25000;
+  const sec36Fine = getActivePenaltyFine(rulesDataset, 'SEC-36-1', 25000);
+  const sec18MrpFine = getActivePenaltyFine(rulesDataset, 'SEC-18-MRP', sec36Fine);
 
   let detectedFaultCode: OpticalFaultCode | null = forcedFault;
   if (!detectedFaultCode) {
@@ -1065,13 +1068,17 @@ export function evaluateRealCameraConveyorFrame(params: {
     const allViolations = [...labelViolations, ...qrDefectMsgs];
 
     const hasMismatchDefect = consistencyMismatches.length > 0;
+    const hasMrpViolation = aiInspection.declarations.some(
+      (d) => d.status === 'NON_COMPLIANT' && d.ruleCode.toLowerCase().includes('6(1)(e)')
+    );
+    const activeBaseFine = hasMrpViolation ? Math.max(sec36Fine, sec18MrpFine) : sec36Fine;
     const mergedRecord: InspectionRecord = hasMismatchDefect
       ? {
           ...aiInspection,
           verdict: 'SERIOUS_VIOLATION',
           enforcementStatus: 'PENDING_REVIEW',
           violationsCount: aiInspection.violationsCount + consistencyMismatches.length,
-          potentialFineInr: Math.max(aiInspection.potentialFineInr, sec36Fine),
+          potentialFineInr: Math.max(aiInspection.potentialFineInr, activeBaseFine),
           complianceScore:
             typeof aiInspection.complianceScore === 'number'
               ? Math.max(0, aiInspection.complianceScore - consistencyMismatches.length * 20)

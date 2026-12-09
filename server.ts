@@ -1,5 +1,6 @@
 import express from 'express';
 import dotenv from 'dotenv';
+import { z } from 'zod';
 import { GoogleGenAI, type GenerateContentParameters } from '@google/genai';
 import { SAMPLE_PACKAGES } from './src/data/samplePackages.ts';
 import { INITIAL_RULES_DATASET } from './src/data/rulesData.ts';
@@ -246,6 +247,52 @@ function resolveGeminiModel(raw?: string): { model: string; warning: string | nu
   return { model: normalizedId, warning: null };
 }
 
+export const CustomRulesetOverrideSchema = z
+  .object({
+    version: z.string().optional(),
+    rules: z.array(z.any()).optional(),
+    penaltySchedule: z.array(z.any()).optional(),
+    prohibitedIngredients: z.array(z.any()).optional(),
+    gazetteNotifications: z.array(z.any()).optional(),
+    groundingSources: z.array(z.any()).optional(),
+  })
+  .passthrough()
+  .optional();
+
+export function resolveEffectiveRulesDataset(
+  activeDataset: DynamicRulesDataset,
+  customRuleset?: unknown
+): DynamicRulesDataset {
+  if (!customRuleset || typeof customRuleset !== 'object') {
+    return activeDataset;
+  }
+  const candidate = customRuleset as Partial<DynamicRulesDataset>;
+  return {
+    ...activeDataset,
+    ...candidate,
+    rules:
+      Array.isArray(candidate.rules) && candidate.rules.length > 0
+        ? candidate.rules
+        : activeDataset.rules,
+    penaltySchedule:
+      Array.isArray(candidate.penaltySchedule) && candidate.penaltySchedule.length > 0
+        ? candidate.penaltySchedule
+        : activeDataset.penaltySchedule,
+    prohibitedIngredients:
+      Array.isArray(candidate.prohibitedIngredients) && candidate.prohibitedIngredients.length > 0
+        ? candidate.prohibitedIngredients
+        : activeDataset.prohibitedIngredients,
+    gazetteNotifications:
+      Array.isArray(candidate.gazetteNotifications) && candidate.gazetteNotifications.length > 0
+        ? candidate.gazetteNotifications
+        : activeDataset.gazetteNotifications,
+    groundingSources:
+      Array.isArray(candidate.groundingSources) && candidate.groundingSources.length > 0
+        ? candidate.groundingSources
+        : activeDataset.groundingSources,
+  };
+}
+
 export function createApp(deps: ServerDependencies = {}) {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -278,18 +325,26 @@ export function createApp(deps: ServerDependencies = {}) {
     );
 
   let storeInitPromise: Promise<void> | null = null;
-  const ensureStoreReady = () => {
+  let storeInitFailedMessage: string | null = null;
+  const ensureStoreReady = async () => {
     if (!storeInitPromise) {
       storeInitPromise = (async () => {
-        await store.init(seededInspections, seededActivities, activeRulesDataset);
-        const [loadedInsp, loadedAct, loadedRules] = await Promise.all([
-          store.loadInspections(),
-          store.loadActivities(),
-          store.loadRulesDataset(),
-        ]);
-        if (loadedInsp.length > 0) inspections = loadedInsp;
-        if (loadedAct.length > 0) activities = loadedAct;
-        if (loadedRules) activeRulesDataset = loadedRules;
+        try {
+          await store.init(seededInspections, seededActivities, activeRulesDataset);
+          const [loadedInsp, loadedAct, loadedRules] = await Promise.all([
+            store.loadInspections(),
+            store.loadActivities(),
+            store.loadRulesDataset(),
+          ]);
+          if (loadedInsp.length > 0) inspections = loadedInsp;
+          if (loadedAct.length > 0) activities = loadedAct;
+          if (loadedRules) activeRulesDataset = loadedRules;
+          storeInitFailedMessage = null;
+        } catch (err: any) {
+          storeInitPromise = null;
+          storeInitFailedMessage = err?.message || 'Persistence cold-start initialization failed';
+          console.error('Store initialization degraded to in-memory seed:', storeInitFailedMessage);
+        }
       })();
     }
     return storeInitPromise;
@@ -425,15 +480,15 @@ export function createApp(deps: ServerDependencies = {}) {
     res.json({ success: true });
   });
 
-  function buildDynamicScanSystemPrompt(): string {
-    const rulesText = activeRulesDataset.rules
+  function buildDynamicScanSystemPrompt(dataset: DynamicRulesDataset = activeRulesDataset): string {
+    const rulesText = dataset.rules
       .map(
         (r, idx) =>
           `${idx + 1}. ${r.code} — ${r.title} [Effective: ${r.effectiveDate} | Ref: ${r.amendmentReference}]: ${r.description}\n   Mandatory checks: ${r.mandatoryRequirements.join(' ; ')}`
       )
       .join('\n');
 
-    const fontScheduleText = activeRulesDataset.fontSizeTable
+    const fontScheduleText = dataset.fontSizeTable
       .map(
         (f) =>
           `- ${f.netQuantityRange} (PDP ${f.pdpAreaRange}): Printed min ${f.minPrintedHeightMm}mm / Moulded min ${f.minMouldedHeightMm}mm`
@@ -441,7 +496,7 @@ export function createApp(deps: ServerDependencies = {}) {
       .join('\n');
 
     return `You are an optical label OCR and structured extraction engine for packaged commodity inspections under the Legal Metrology (Packaged Commodities) Rules, 2011 (India).
-Active Ruleset Reference: ${activeRulesDataset.version}.
+Active Ruleset Reference: ${dataset.version}.
 
 RULES REFERENCE:
 ${rulesText}
@@ -910,6 +965,7 @@ async function generateFallbackInspection(params: {
   visionStatus: InspectionRecord['visionStatus'];
   retryAfterMs?: number | null;
   gstProvider: GstVerificationProvider;
+  rulesDataset?: DynamicRulesDataset;
 }): Promise<{
   inspection: InspectionRecord;
   sourceMode: ScanSourceMode;
@@ -939,6 +995,8 @@ async function generateFallbackInspection(params: {
     retryAfterMs = null,
     gstProvider,
   } = params;
+
+  const effectiveRules = params.rulesDataset || activeRulesDataset;
 
   const nowIso = new Date().toISOString();
   const cleanOcrText = typeof ocrText === 'string' ? ocrText.trim() : '';
@@ -983,7 +1041,7 @@ async function generateFallbackInspection(params: {
     parsed.declaredIngredients,
     productName,
     category,
-    activeRulesDataset,
+    effectiveRules,
     {
       rawText: hasUsableOcrText ? cleanOcrText : null,
       fssaiLicense: parsed.parsedFields.fssaiLicense,
@@ -992,7 +1050,7 @@ async function generateFallbackInspection(params: {
   const deterministicResult = computeDeterministicComplianceResult({
     declarations: annotatedDeclarations,
     ingredientAnalysis,
-    rulesDataset: activeRulesDataset,
+    rulesDataset: effectiveRules,
   });
 
   const estimatedConfidence =
@@ -1115,15 +1173,15 @@ async function generateFallbackInspection(params: {
     modelName: sourceMode === 'ocr-fallback' ? 'deterministic-ocr-parser' : 'heuristic-fallback',
     analysedAt: nowIso,
     confidence: estimatedConfidence,
-    rulesVersionApplied: activeRulesDataset.version,
-    rulesSyncedAtApplied: activeRulesDataset.lastSyncedAt,
-    appliedGazetteCitations: activeRulesDataset.gazetteNotifications
+    rulesVersionApplied: effectiveRules.version,
+    rulesSyncedAtApplied: effectiveRules.lastSyncedAt,
+    appliedGazetteCitations: effectiveRules.gazetteNotifications
       .slice(0, 2)
       .map((g) => g.gazetteNumber),
     statutoryAuditSummary:
       deterministicResult.verdict === 'INCOMPLETE'
-        ? `Incomplete / Not Verifiable (${sourceMode}, quality=${qualityStatus}) under ${activeRulesDataset.version}. Reason: ${failureReason}. Extracted ${detectedCount} declaration(s); ${deterministicResult.missingRequiredRules.length} panel field(s) not visible on scanned face.`
-        : `Evaluated via OCR Fallback (${activeRulesDataset.version}). Reason: ${failureReason}. Packaging Score: ${deterministicResult.packagingScore}/100.`,
+        ? `Incomplete / Not Verifiable (${sourceMode}, quality=${qualityStatus}) under ${effectiveRules.version}. Reason: ${failureReason}. Extracted ${detectedCount} declaration(s); ${deterministicResult.missingRequiredRules.length} panel field(s) not visible on scanned face.`
+        : `Evaluated via OCR Fallback (${effectiveRules.version}). Reason: ${failureReason}. Packaging Score: ${deterministicResult.packagingScore}/100.`,
     inspectorNotes: `[${visionStatus || sourceMode.toUpperCase()} · ${qualityStatus.toUpperCase()}]: ${failureReason}. ${
       hasUsableOcrText
         ? `Parsed ${detectedCount} declaration(s) from OCR text; ${deterministicResult.missingRequiredRules.length} field(s) not visible on this scanned pack face (inspect reverse/side flap if present elsewhere).`
@@ -1157,7 +1215,10 @@ app.post('/api/scan', async (req, res) => {
       clientBarcode,
       opticalMetrics,
       frameFingerprint,
+      customRuleset,
     } = req.body || {};
+
+    const effectiveRules = resolveEffectiveRulesDataset(activeRulesDataset, customRuleset);
 
     if (!image || typeof image !== 'string') {
       return res.status(422).json({
@@ -1264,6 +1325,7 @@ app.post('/api/scan', async (req, res) => {
         visionStatus,
         retryAfterMs,
         gstProvider,
+        rulesDataset: effectiveRules,
       });
 
       inspections.unshift(fb.inspection);
@@ -1314,8 +1376,8 @@ app.post('/api/scan', async (req, res) => {
     let geminiResultText = '';
     let activeVisionModel = geminiModel;
     try {
-      const systemPrompt = buildDynamicScanSystemPrompt();
-      const promptText = `Extract label declarations, ingredients, rawText OCR transcript (including FSSAI Lic. No., GSTIN if printed, nutrition info, allergens, consumer care), and barcode from this packaged commodity image using ruleset ${activeRulesDataset.version}. Optional operator hints — Product: ${
+      const systemPrompt = buildDynamicScanSystemPrompt(effectiveRules);
+      const promptText = `Extract label declarations, ingredients, rawText OCR transcript (including FSSAI Lic. No., GSTIN if printed, nutrition info, allergens, consumer care), and barcode from this packaged commodity image using ruleset ${effectiveRules.version}. Optional operator hints — Product: ${
         productNameHint || 'Not provided'
       }, Category: ${categoryHint || 'Not provided'}, Jurisdiction: ${locationHint || 'Not provided'}.`;
 
@@ -1555,7 +1617,7 @@ app.post('/api/scan', async (req, res) => {
       sanitizedDeclaredIngredients,
       extracted.productName,
       resolvedCategory,
-      activeRulesDataset,
+      effectiveRules,
       {
         rawText: combinedRawText,
         fssaiLicense: parsedFromRaw?.parsedFields.fssaiLicense || null,
@@ -1565,7 +1627,7 @@ app.post('/api/scan', async (req, res) => {
     const deterministicResult = computeDeterministicComplianceResult({
       declarations: annotatedDeclarations,
       ingredientAnalysis,
-      rulesDataset: activeRulesDataset,
+      rulesDataset: effectiveRules,
     });
 
     const { qualityStatus, qualityHints } = evaluateImageQuality({
@@ -1614,14 +1676,14 @@ app.post('/api/scan', async (req, res) => {
       provider: gstProvider,
     });
 
-    const appliedCitations = activeRulesDataset.gazetteNotifications
+    const appliedCitations = (effectiveRules.gazetteNotifications || [])
       .slice(0, 4)
-      .map((g) => g.gazetteNumber);
+      .map((g: GazetteNotification) => g.gazetteNumber);
 
     const auditSummary =
       deterministicResult.verdict === 'INCOMPLETE'
-        ? `Incomplete / Not Verifiable against ${activeRulesDataset.version}. Extracted ${detectedCount} declaration(s); not visible on scanned face: ${deterministicResult.missingRequiredRules.join('; ')}.`
-        : `Evaluated deterministically against ${activeRulesDataset.version} (${activeRulesDataset.syncStatus}). Packaging Score: ${deterministicResult.packagingScore}/100; ${
+        ? `Incomplete / Not Verifiable against ${effectiveRules.version}. Extracted ${detectedCount} declaration(s); not visible on scanned face: ${deterministicResult.missingRequiredRules.join('; ')}.`
+        : `Evaluated deterministically against ${effectiveRules.version} (${effectiveRules.syncStatus}). Packaging Score: ${deterministicResult.packagingScore}/100; ${
             ingredientAnalysis.ingredientOnlyVerdict === 'NOT_APPLICABLE'
               ? `Formulation Audit: N/A (${resolvedCategory})`
               : `Formulation Score: ${ingredientAnalysis.ingredientLegalityScore}/100`
@@ -1692,8 +1754,8 @@ app.post('/api/scan', async (req, res) => {
       analysedAt,
       confidence: extracted.confidence ?? null,
       imageRef,
-      rulesVersionApplied: activeRulesDataset.version,
-      rulesSyncedAtApplied: activeRulesDataset.lastSyncedAt,
+      rulesVersionApplied: effectiveRules.version,
+      rulesSyncedAtApplied: effectiveRules.lastSyncedAt,
       appliedGazetteCitations: appliedCitations,
       statutoryAuditSummary: auditSummary,
       inspectorNotes:
@@ -1705,7 +1767,7 @@ app.post('/api/scan', async (req, res) => {
             } ${extracted.inspectorSummary || ''}`.trim()
           : `${
               extracted.inspectorSummary ||
-              `Deterministic LMPCR compliance audit completed on Gemini OCR output under ${activeRulesDataset.version}.`
+              `Deterministic LMPCR compliance audit completed on Gemini OCR output under ${effectiveRules.version}.`
             }${
               ingredientAnalysis.hasIllegalOrBannedIngredient
                 ? ` [INGREDIENT VIOLATION]: ${ingredientAnalysis.legalVerdictSummary}`
@@ -1771,7 +1833,7 @@ app.post('/api/scan', async (req, res) => {
 // Dedicated Ingredient-Based Legality Check & Advisory Endpoint (driven by live activeRulesDataset)
 app.post('/api/check-ingredients', async (req, res) => {
   try {
-    const { ingredients, productName, category } = req.body;
+    const { ingredients, productName, category, customRuleset } = req.body || {};
     let list: string[] = [];
 
     if (Array.isArray(ingredients)) {
@@ -1787,16 +1849,18 @@ app.post('/api/check-ingredients', async (req, res) => {
       return res.status(400).json({ error: 'Please provide at least one declared ingredient.' });
     }
 
+    const effectiveRules = resolveEffectiveRulesDataset(activeRulesDataset, customRuleset);
+
     const analysis = evaluateIngredientsDeterministically(
       list,
       productName || 'Commodity Formulation',
       category || 'Food & Beverage',
-      activeRulesDataset
+      effectiveRules
     );
 
     return res.json({
       success: true,
-      rulesVersionApplied: activeRulesDataset.version,
+      rulesVersionApplied: effectiveRules.version,
       ingredientAnalysis: analysis,
     });
   } catch (error: any) {
@@ -2911,6 +2975,31 @@ app.post('/api/seed-reset', requireAuth, requireRole('controller'), async (_req,
   res.json({ success: true, count: inspections.length });
 });
 
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use('/api', (err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (res.headersSent) return;
+  const isPayloadTooLarge = err?.type === 'entity.too.large' || err?.status === 413;
+  const isSyntaxErr = err instanceof SyntaxError && 'body' in err;
+  const status = isPayloadTooLarge ? 413 : isSyntaxErr ? 400 : typeof err?.status === 'number' ? err.status : 500;
+  const message = isPayloadTooLarge
+    ? 'Uploaded image or payload exceeds server request limit. Please retry with a smaller or compressed image.'
+    : isSyntaxErr
+    ? 'Malformed JSON request body.'
+    : err?.message || 'Internal API error.';
+
+  if (req.path === '/scan') {
+    return res.status(status).json({
+      status: 'ANALYSIS_FAILED',
+      reason: message,
+      error: message,
+    });
+  }
+  return res.status(status).json({ error: message });
+});
+
   return app;
 }
 
@@ -2940,6 +3029,6 @@ export async function startServer() {
   });
 }
 
-if (!process.env.VITEST) {
+if (!process.env.VITEST && !process.env.VERCEL && !process.env.VERCEL_ENV) {
   startServer();
 }

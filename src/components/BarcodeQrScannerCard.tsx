@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { IScannerControls } from '@zxing/browser';
 import { Gs1ValidationResult, InspectionRecord } from '../types/metrology';
+import { extractApiErrorMessage, safeParseJson } from '../utils/safeFetchJson';
 import {
   createMultiFormatReader,
   createQrSvgDataUrl,
@@ -129,9 +130,9 @@ export const BarcodeQrScannerCard: React.FC<BarcodeQrScannerCardProps> = ({
             inspection: inspToCompare || undefined,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || `GS1 verification failed (${res.status})`);
+        const data = await safeParseJson<Record<string, any>>(res);
+        if (!res.ok || !data) {
+          throw new Error(extractApiErrorMessage(res, data, `GS1 verification failed (${res.status})`));
         }
         setValidation(data.validation);
         setMatchedDbInspection(data.matchedInspection || null);

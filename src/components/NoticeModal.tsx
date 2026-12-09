@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { X, Send, Printer, Scale, AlertTriangle, CheckCircle } from 'lucide-react';
 import { InspectionRecord } from '../types/metrology';
+import { extractApiErrorMessage, safeParseJson } from '../utils/safeFetchJson';
 
 interface NoticeModalProps {
   inspection: InspectionRecord | null;
@@ -73,12 +74,13 @@ export const NoticeModal: React.FC<NoticeModalProps> = ({
         }),
       });
 
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to dispatch notice to enforcement network.');
+      const data = await safeParseJson<Record<string, any>>(response);
+      if (!response.ok || !data) {
+        throw new Error(
+          extractApiErrorMessage(response, data, 'Failed to dispatch notice to enforcement network.')
+        );
       }
 
-      const data = await response.json();
       setSuccessMessage(data.message || 'Statutory notice dispatched.');
       if (data.inspection) {
         onNoticeIssued(data.inspection);

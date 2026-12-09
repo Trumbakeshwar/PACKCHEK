@@ -38,13 +38,17 @@ import { useToast } from './components/ToastProvider';
 import {
   clearAllDemoStorage,
   clearPersistedDataset,
+  clearPersistedRulesDataset,
   loadPersistedDataset,
   loadPersistedInspections,
+  loadPersistedRulesDataset,
   loadPersistedUserRole,
   savePersistedDataset,
   savePersistedInspections,
+  savePersistedRulesDataset,
   savePersistedUserRole,
 } from './utils/appPersistence';
+import { extractApiErrorMessage, safeParseJson } from './utils/safeFetchJson';
 
 function resolveTabFromPathname(pathname: string): NavTab {
   const normalized = pathname.replace(/\/+$/, '') || '/';
@@ -143,6 +147,17 @@ function buildInitialActivities(records: InspectionRecord[]): ActivityEvent[] {
   return events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 }
 
+function mergeUniqueActivities(incoming: ActivityEvent[], existing: ActivityEvent[]): ActivityEvent[] {
+  const seen = new Set<string>();
+  const merged: ActivityEvent[] = [];
+  for (const evt of [...incoming, ...existing]) {
+    if (!evt?.id || seen.has(evt.id)) continue;
+    seen.add(evt.id);
+    merged.push(evt);
+  }
+  return merged;
+}
+
 export default function App() {
   const { showToast } = useToast();
   const initialTab: NavTab =
@@ -210,7 +225,9 @@ export default function App() {
     () => (loadPersistedInspections() ?? SAMPLE_PACKAGES.map((s) => s.mockInspection))[0] ?? null
   );
 
-  const [rulesDataset, setRulesDataset] = useState<DynamicRulesDataset>(INITIAL_RULES_DATASET);
+  const [rulesDataset, setRulesDataset] = useState<DynamicRulesDataset>(
+    () => loadPersistedRulesDataset() ?? INITIAL_RULES_DATASET
+  );
   const [complianceDataset, setComplianceDataset] = useState<SyntheticDatasetRecord[]>(
     () => loadPersistedDataset()?.records ?? PRELOADED_LEGAL_METROLOGY_DATASET
   );
@@ -248,8 +265,8 @@ export default function App() {
     try {
       const res = await fetch('/api/activities');
       if (res.ok) {
-        const data = await res.json();
-        if (data.activities) {
+        const data = await safeParseJson<{ activities?: ActivityEvent[] }>(res);
+        if (data?.activities) {
           setActivities(data.activities);
         }
       }
@@ -269,12 +286,12 @@ export default function App() {
           fetch('/api/auth/me', { credentials: 'include' }),
         ]);
         if (inspRes.ok) {
-          const data = await inspRes.json();
-          if (data.inspections && data.inspections.length > 0) {
+          const data = await safeParseJson<{ inspections?: InspectionRecord[] }>(inspRes);
+          if (data?.inspections && data.inspections.length > 0) {
             setInspections((prev) => {
-              const serverIds = new Set(data.inspections.map((s: InspectionRecord) => s.id));
+              const serverIds = new Set(data.inspections!.map((s: InspectionRecord) => s.id));
               const localOnly = prev.filter((p) => !serverIds.has(p.id));
-              return [...localOnly, ...data.inspections];
+              return [...localOnly, ...data.inspections!];
             });
             if (!currentInspection) {
               setCurrentInspection(data.inspections[0]);
@@ -282,20 +299,32 @@ export default function App() {
           }
         }
         if (actRes.ok) {
-          const actData = await actRes.json();
-          if (actData.activities && actData.activities.length > 0) {
-            setActivities(actData.activities);
+          const actData = await safeParseJson<{ activities?: ActivityEvent[] }>(actRes);
+          if (actData?.activities && actData.activities.length > 0) {
+            setActivities((prev) => mergeUniqueActivities(actData.activities!, prev));
           }
         }
         if (rulesRes.ok) {
-          const rulesData = await rulesRes.json();
-          if (rulesData.rulesDataset) {
-            setRulesDataset(rulesData.rulesDataset);
+          const rulesData = await safeParseJson<{ rulesDataset?: DynamicRulesDataset }>(rulesRes);
+          if (rulesData?.rulesDataset) {
+            const localRules = loadPersistedRulesDataset();
+            if (!localRules || localRules.syncStatus === 'BASELINE') {
+              setRulesDataset(rulesData.rulesDataset);
+            }
           }
         }
         if (authRes.ok) {
-          const authData = await authRes.json();
-          if (authData.authenticated && authData.user) {
+          const authData = await safeParseJson<{
+            authenticated?: boolean;
+            user?: {
+              id: string;
+              name: string;
+              email: string;
+              role: 'inspector' | 'brand' | 'controller';
+              designation: string;
+            };
+          }>(authRes);
+          if (authData?.authenticated && authData.user) {
             setAuthUser(authData.user);
             setUserRole(authData.user.role);
           }
@@ -318,11 +347,11 @@ export default function App() {
         credentials: 'include',
         body: JSON.stringify({ email: authEmail.trim(), password: authPassword }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await safeParseJson<Record<string, any>>(res);
       if (!res.ok) {
-        throw new Error(data.error || `Authentication failed (HTTP ${res.status})`);
+        throw new Error(extractApiErrorMessage(res, data, `Authentication failed (HTTP ${res.status})`));
       }
-      if (data.user) {
+      if (data?.user) {
         setAuthUser(data.user);
         setUserRole(data.user.role);
         const syncedSession: QcStationSession = {
@@ -399,6 +428,7 @@ export default function App() {
     setInspections(seededInspections);
     setActivities(buildInitialActivities(seededInspections));
     setCurrentInspection(seededInspections[0] ?? null);
+    setRulesDataset(INITIAL_RULES_DATASET);
     showToast('Demo Data Restored', {
       description: `Reset dataset (${PRELOADED_LEGAL_METROLOGY_DATASET.length} SKUs), logs, and session to default.`,
       variant: 'info',
@@ -407,10 +437,17 @@ export default function App() {
 
   const handleRulesUpdated = (updated: DynamicRulesDataset, activity?: ActivityEvent) => {
     setRulesDataset(updated);
-    if (activity) {
-      setActivities((prev) => [activity, ...prev]);
+    if (updated.syncStatus === 'BASELINE') {
+      clearPersistedRulesDataset();
+    } else {
+      savePersistedRulesDataset(updated);
     }
-    refreshActivities();
+    if (activity) {
+      setActivities((prev) => mergeUniqueActivities([activity], prev));
+    }
+    if (authUser) {
+      refreshActivities();
+    }
   };
 
   // When a new scan completes or an inline OCR declaration edit updates an inspection
@@ -425,31 +462,35 @@ export default function App() {
       return [newInspection, ...prev];
     });
     setCurrentInspection(newInspection);
-    setActivities((prev) => [
-      {
-        id: `ACT-SCAN-${newInspection.id}-${Date.now()}`,
-        type: 'SCAN',
-        timestamp: newInspection.inspectionDate || new Date().toISOString(),
-        inspectionId: newInspection.id,
-        productName: newInspection.productName,
-        brandName: newInspection.brandName,
-        actor: newInspection.inspectorName,
-        title:
-          newInspection.verdict === 'INCOMPLETE'
-            ? 'Commodity Scan Incomplete / Not Verifiable'
-            : 'Commodity Label Scanned',
-        description:
-          newInspection.verdict === 'INCOMPLETE'
-            ? `Missing ${newInspection.missingRequiredRules?.length || 1} required declaration(s)`
-            : newInspection.violationsCount > 0
-            ? `${newInspection.violationsCount} statutory violation${newInspection.violationsCount === 1 ? '' : 's'} detected via optical scan`
-            : 'Passed automated LMPCR 2011 compliance verification',
-        verdict: newInspection.verdict,
-        complianceScore: newInspection.complianceScore,
-        fineInr: newInspection.potentialFineInr,
-      },
-      ...prev,
-    ]);
+    setActivities((prev) =>
+      mergeUniqueActivities(
+        [
+          {
+            id: `ACT-SCAN-${newInspection.id}-${Date.now()}`,
+            type: 'SCAN',
+            timestamp: newInspection.inspectionDate || new Date().toISOString(),
+            inspectionId: newInspection.id,
+            productName: newInspection.productName,
+            brandName: newInspection.brandName,
+            actor: newInspection.inspectorName,
+            title:
+              newInspection.verdict === 'INCOMPLETE'
+                ? 'Commodity Scan Incomplete / Not Verifiable'
+                : 'Commodity Label Scanned',
+            description:
+              newInspection.verdict === 'INCOMPLETE'
+                ? `Missing ${newInspection.missingRequiredRules?.length || 1} required declaration(s)`
+                : newInspection.violationsCount > 0
+                ? `${newInspection.violationsCount} statutory violation${newInspection.violationsCount === 1 ? '' : 's'} detected via optical scan`
+                : 'Passed automated LMPCR 2011 compliance verification',
+            verdict: newInspection.verdict,
+            complianceScore: newInspection.complianceScore,
+            fineInr: newInspection.potentialFineInr,
+          },
+        ],
+        prev
+      )
+    );
     refreshActivities();
   };
 
@@ -522,20 +563,22 @@ export default function App() {
         body: JSON.stringify({ enforcementStatus: newStatus }),
       });
       if (res.status === 401 || res.status === 403) {
-        const errData = await res.json().catch(() => ({}));
-        setAuthError(errData.error || 'Officer sign-in required to update enforcement status.');
+        const errData = await safeParseJson<Record<string, any>>(res);
+        setAuthError(errData?.error || 'Officer sign-in required to update enforcement status.');
         setIsAuthModalOpen(true);
         return;
       }
       if (res.ok) {
-        const data = await res.json();
-        if (data.inspection) {
-          setInspections((prev) => prev.map((i) => (i.id === id ? data.inspection : i)));
+        const data = await safeParseJson<{ inspection?: InspectionRecord; activity?: ActivityEvent }>(res);
+        const updatedInsp = data?.inspection;
+        const updatedAct = data?.activity;
+        if (updatedInsp) {
+          setInspections((prev) => prev.map((i) => (i.id === id ? updatedInsp : i)));
           if (currentInspection?.id === id) {
-            setCurrentInspection(data.inspection);
+            setCurrentInspection(updatedInsp);
           }
-          if (data.activity) {
-            setActivities((prev) => [data.activity, ...prev]);
+          if (updatedAct) {
+            setActivities((prev) => [updatedAct, ...prev]);
           } else {
             refreshActivities();
           }
@@ -702,6 +745,7 @@ export default function App() {
                     userRole={userRole}
                     initialCameraOpen={openCameraOnScan}
                     rulesVersion={rulesDataset.version}
+                    rulesDataset={rulesDataset}
                   />
                 )}
 
@@ -771,6 +815,11 @@ export default function App() {
                     rulesDataset={rulesDataset}
                     onRulesUpdated={handleRulesUpdated}
                     userRole={userRole}
+                    authUser={authUser}
+                    onOpenAuthModal={() => {
+                      setAuthError(null);
+                      setIsAuthModalOpen(true);
+                    }}
                   />
                 )}
 

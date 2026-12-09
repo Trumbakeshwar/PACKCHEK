@@ -18,6 +18,8 @@ import {
   savePersistedInspections,
   savePersistedUserRole,
 } from '../../src/utils/appPersistence';
+import { extractApiErrorMessage, safeParseJson } from '../../src/utils/safeFetchJson';
+import { ScanView } from '../../src/components/ScanView';
 
 function stubCanvas2d() {
   const fakeCtx = {
@@ -246,5 +248,57 @@ describe('Pre-Publish Optimization, Resilience & UX Polish', () => {
     expect(toast).toHaveTextContent(/Demo Data Restored/i);
     expect(loadPersistedDataset()).toBeNull();
     expect(loadPersistedUserRole()).toBe('inspector');
+  });
+
+  it('safeParseJson & ScanView handle non-JSON 404 ("The page could not be found") and 413 responses without SyntaxError', async () => {
+    const html404Resp = new Response('The page could not be found', {
+      status: 404,
+      headers: { 'Content-Type': 'text/plain' },
+    });
+    const parsed404 = await safeParseJson(html404Resp);
+    expect(parsed404).toBeNull();
+    expect(extractApiErrorMessage(html404Resp, parsed404)).toBe('Server responded with HTTP 404.');
+
+    const payload413Resp = new Response('Request Entity Too Large', { status: 413 });
+    const parsed413 = await safeParseJson(payload413Resp);
+    expect(extractApiErrorMessage(payload413Resp, parsed413)).toMatch(/4\.5 MB/i);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('The page could not be found', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain' },
+        })
+      )
+    );
+
+    const { container } = render(
+      <ScanView
+        onScanComplete={vi.fn()}
+        onOpenNoticeModal={vi.fn()}
+        onOpenReportModal={vi.fn()}
+        currentInspection={null}
+        setCurrentInspection={vi.fn()}
+        userRole="inspector"
+      />
+    );
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const fakeReadAsDataURL = vi.fn(function (this: FileReader) {
+      Object.defineProperty(this, 'result', { value: 'data:image/jpeg;base64,AAAA' });
+      this.onload?.({ target: this } as ProgressEvent<FileReader>);
+    });
+    vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementation(fakeReadAsDataURL);
+
+    fireEvent.change(fileInput, {
+      target: { files: [new File(['img'], 'sample.jpg', { type: 'image/jpeg' })] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Analysis failed/i)).toBeInTheDocument();
+      expect(screen.getByText(/Server responded with HTTP 404\./i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Unexpected token/i)).toBeNull();
   });
 });

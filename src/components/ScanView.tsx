@@ -24,8 +24,9 @@ import {
   Terminal,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { InspectionRecord, DeclarationItem } from '../types/metrology';
+import { DynamicRulesDataset, InspectionRecord, DeclarationItem } from '../types/metrology';
 import { SAMPLE_PACKAGES, SamplePackagePreset } from '../data/samplePackages';
+import { INITIAL_RULES_DATASET } from '../data/rulesData';
 import { CameraModal } from './CameraModal';
 import { IngredientAuditCard } from './IngredientAuditCard';
 import { BarcodeQrScannerCard } from './BarcodeQrScannerCard';
@@ -33,6 +34,11 @@ import {
   recalculateInspectionFromDeclarations,
   revalidateSingleDeclaration,
 } from '../utils/declarationValidator';
+import {
+  compressImageElementToPayloadCap,
+  DEFAULT_VERCEL_DATA_URL_CHAR_CAP,
+} from '../utils/imageTelemetry';
+import { extractApiErrorMessage, safeParseJson } from '../utils/safeFetchJson';
 
 interface ScanViewProps {
   onScanComplete: (inspection: InspectionRecord) => void;
@@ -44,6 +50,7 @@ interface ScanViewProps {
   userRole: 'inspector' | 'brand' | 'controller';
   initialCameraOpen?: boolean;
   rulesVersion?: string;
+  rulesDataset?: DynamicRulesDataset;
 }
 
 export const ScanView: React.FC<ScanViewProps> = ({
@@ -56,6 +63,7 @@ export const ScanView: React.FC<ScanViewProps> = ({
   userRole,
   initialCameraOpen = false,
   rulesVersion = 'LMPCR-2011.2026.1',
+  rulesDataset = INITIAL_RULES_DATASET,
 }) => {
   const [selectedImage, setSelectedImage] = useState<string | null>(
     currentInspection ? currentInspection.imageUrl : null
@@ -239,17 +247,16 @@ export const ScanView: React.FC<ScanViewProps> = ({
                   }
                 : undefined;
 
-            // Normalize AVIF -> PNG via full-resolution canvas for downstream Vision/OCR engines
+            // Normalize AVIF -> PNG or compress oversized photos (>2.4MB data URL) so Vercel 4.5MB limit is never hit
             let scanImageDataUrl = dataUrl;
-            if (/^data:image\/avif/i.test(dataUrl) && natW > 0 && natH > 0) {
-              const fullCanvas = document.createElement('canvas');
-              fullCanvas.width = Math.min(natW, 1920);
-              fullCanvas.height = Math.round((natH * fullCanvas.width) / natW);
-              const fCtx = fullCanvas.getContext('2d');
-              if (fCtx) {
-                fCtx.drawImage(img, 0, 0, fullCanvas.width, fullCanvas.height);
-                scanImageDataUrl = fullCanvas.toDataURL('image/png');
-              }
+            const needsAvifConversion = /^data:image\/avif/i.test(dataUrl);
+            const needsPayloadCompression = dataUrl.length > DEFAULT_VERCEL_DATA_URL_CHAR_CAP;
+            if ((needsAvifConversion || needsPayloadCompression) && natW > 0 && natH > 0) {
+              scanImageDataUrl = compressImageElementToPayloadCap(img, natW, natH, dataUrl, {
+                maxSide: needsPayloadCompression ? 1600 : 1920,
+                preferPngIfUnderCap: needsAvifConversion && !needsPayloadCompression,
+                maxDataUrlChars: DEFAULT_VERCEL_DATA_URL_CHAR_CAP,
+              });
             }
 
             // Decode EAN-13 / QR barcodes client-side from image so Vision 429 still preserves GTIN
@@ -311,14 +318,14 @@ export const ScanView: React.FC<ScanViewProps> = ({
           locationHint: 'Field Enforcement Verification',
           ...(probe.opticalMetrics ? { opticalMetrics: probe.opticalMetrics } : {}),
           ...(probe.clientBarcode ? { clientBarcode: probe.clientBarcode } : {}),
+          ...(rulesDataset?.syncStatus === 'MANUAL_AMENDMENT' ? { customRuleset: rulesDataset } : {}),
         }),
       });
 
-      const payload = await response.json().catch(() => ({}));
+      const payload = await safeParseJson<Record<string, any>>(response);
 
       if (!response.ok || payload?.status === 'ANALYSIS_FAILED') {
-        const failureReason =
-          payload?.reason || payload?.error || `Server responded with HTTP ${response.status}.`;
+        const failureReason = extractApiErrorMessage(response, payload);
         setCurrentInspection(null);
         setScanFailure({ reason: failureReason });
         return;
@@ -373,7 +380,8 @@ export const ScanView: React.FC<ScanViewProps> = ({
     );
     const updatedRecord = recalculateInspectionFromDeclarations(
       currentInspection,
-      updatedDeclarations
+      updatedDeclarations,
+      rulesDataset
     );
     setCurrentInspection(updatedRecord);
     if (onInspectionInlineUpdate) {
@@ -404,9 +412,9 @@ export const ScanView: React.FC<ScanViewProps> = ({
           fssaiLicense: currentInspection.fssaiLicense,
         }),
       });
-      const payload = await resp.json();
-      if (!resp.ok || !payload.verification) {
-        setGstVerifyError(payload?.error || 'Failed to verify GSTIN.');
+      const payload = await safeParseJson<Record<string, any>>(resp);
+      if (!resp.ok || !payload?.verification) {
+        setGstVerifyError(extractApiErrorMessage(resp, payload, 'Failed to verify GSTIN.'));
         return;
       }
 
@@ -1312,6 +1320,7 @@ export const ScanView: React.FC<ScanViewProps> = ({
                     complianceScore={activeInspection.complianceScore}
                     productName={activeInspection.productName}
                     category={activeInspection.category}
+                    rulesDataset={rulesDataset}
                   />
                 )}
 
@@ -1449,6 +1458,7 @@ export const ScanView: React.FC<ScanViewProps> = ({
                     complianceScore={activeInspection.complianceScore}
                     productName={activeInspection.productName}
                     category={activeInspection.category}
+                    rulesDataset={rulesDataset}
                   />
                 )}
 
@@ -1461,6 +1471,7 @@ export const ScanView: React.FC<ScanViewProps> = ({
                       complianceScore={activeInspection.complianceScore}
                       productName={activeInspection.productName}
                       category={activeInspection.category}
+                      rulesDataset={rulesDataset}
                     />
                   )}
 

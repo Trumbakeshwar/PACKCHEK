@@ -236,3 +236,97 @@ export function evaluateImageQuality(params: {
     qualityHints: hints,
   };
 }
+
+/**
+ * Vercel serverless functions enforce a 4.5 MB HTTP request body limit.
+ * Capping base64 data URLs at ~2.4M chars (~1.8 MB raw binary) leaves generous
+ * headroom for JSON metadata and prevents HTTP 413 Payload Too Large HTML errors.
+ */
+export const DEFAULT_VERCEL_DATA_URL_CHAR_CAP = 2_400_000;
+
+export function compressCanvasToPayloadCap(
+  canvas: HTMLCanvasElement,
+  maxDataUrlChars = DEFAULT_VERCEL_DATA_URL_CHAR_CAP
+): string {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) return '';
+  const qualities = [0.88, 0.76, 0.62, 0.48];
+  for (const q of qualities) {
+    try {
+      const candidate = canvas.toDataURL('image/jpeg', q);
+      if (candidate.startsWith('data:image') && candidate.length <= maxDataUrlChars) {
+        return candidate;
+      }
+    } catch {
+      return '';
+    }
+  }
+
+  // Fallback: step-down spatial resolution when dense texture still exceeds cap
+  if (typeof document !== 'undefined') {
+    for (const scale of [0.75, 0.55, 0.4]) {
+      const temp = document.createElement('canvas');
+      temp.width = Math.max(16, Math.round(canvas.width * scale));
+      temp.height = Math.max(16, Math.round(canvas.height * scale));
+      const tCtx = temp.getContext('2d');
+      if (!tCtx) break;
+      tCtx.imageSmoothingEnabled = true;
+      tCtx.drawImage(canvas, 0, 0, temp.width, temp.height);
+      try {
+        const candidate = temp.toDataURL('image/jpeg', 0.6);
+        if (candidate.startsWith('data:image') && candidate.length <= maxDataUrlChars) {
+          return candidate;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  try {
+    const fallback = canvas.toDataURL('image/jpeg', 0.45);
+    return fallback.startsWith('data:image') ? fallback : '';
+  } catch {
+    return '';
+  }
+}
+
+export function compressImageElementToPayloadCap(
+  img: CanvasImageSource,
+  naturalWidth: number,
+  naturalHeight: number,
+  fallbackDataUrl: string,
+  options?: {
+    maxSide?: number;
+    preferPngIfUnderCap?: boolean;
+    maxDataUrlChars?: number;
+  }
+): string {
+  const maxDataUrlChars = options?.maxDataUrlChars ?? DEFAULT_VERCEL_DATA_URL_CHAR_CAP;
+  const maxSide = options?.maxSide ?? 1600;
+  if (typeof document === 'undefined' || naturalWidth <= 0 || naturalHeight <= 0) {
+    return fallbackDataUrl;
+  }
+  const scale = Math.min(1, maxSide / Math.max(naturalWidth, naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(16, Math.round(naturalWidth * scale));
+  canvas.height = Math.max(16, Math.round(naturalHeight * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return fallbackDataUrl;
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+  if (options?.preferPngIfUnderCap) {
+    try {
+      const pngUrl = canvas.toDataURL('image/png');
+      if (pngUrl.startsWith('data:image') && pngUrl.length <= maxDataUrlChars) {
+        return pngUrl;
+      }
+    } catch {
+      // Fall through to JPEG compression
+    }
+  }
+
+  const compressed = compressCanvasToPayloadCap(canvas, maxDataUrlChars);
+  return compressed || fallbackDataUrl;
+}
+

@@ -11,13 +11,17 @@ import {
   Send,
   ArrowRight,
 } from 'lucide-react';
-import { IngredientAnalysis } from '../types/metrology';
+import { DynamicRulesDataset, IngredientAnalysis } from '../types/metrology';
+import { INITIAL_RULES_DATASET } from '../data/rulesData';
+import { evaluateIngredientsDeterministically } from '../utils/scanEngine';
+import { safeParseJson } from '../utils/safeFetchJson';
 
 interface IngredientAuditCardProps {
   analysis: IngredientAnalysis;
   complianceScore: number | null;
   productName?: string;
   category?: string;
+  rulesDataset?: DynamicRulesDataset;
 }
 
 export const IngredientAuditCard: React.FC<IngredientAuditCardProps> = ({
@@ -25,6 +29,7 @@ export const IngredientAuditCard: React.FC<IngredientAuditCardProps> = ({
   complianceScore,
   productName = 'Packaged Commodity',
   category = 'General Merchandise',
+  rulesDataset = INITIAL_RULES_DATASET,
 }) => {
   const [currentAnalysis, setCurrentAnalysis] = useState<IngredientAnalysis>(initialAnalysis);
   const [customInput, setCustomInput] = useState('');
@@ -36,6 +41,23 @@ export const IngredientAuditCard: React.FC<IngredientAuditCardProps> = ({
     setCurrentAnalysis(initialAnalysis);
   }, [initialAnalysis]);
 
+  // Immediately re-evaluate active declared ingredients when rulesDataset updates (e.g. prohibited ingredient added in rulebook)
+  React.useEffect(() => {
+    if (
+      currentAnalysis.declaredIngredients &&
+      currentAnalysis.declaredIngredients.length > 0 &&
+      currentAnalysis.ingredientOnlyVerdict !== 'NOT_APPLICABLE'
+    ) {
+      const recomputed = evaluateIngredientsDeterministically(
+        currentAnalysis.declaredIngredients,
+        productName,
+        category,
+        rulesDataset
+      );
+      setCurrentAnalysis(recomputed);
+    }
+  }, [rulesDataset?.version, rulesDataset?.prohibitedIngredients?.length]);
+
   const hasViolations = currentAnalysis.hasIllegalOrBannedIngredient;
   const isNotApplicable = currentAnalysis.ingredientOnlyVerdict === 'NOT_APPLICABLE';
   const isUnverified = currentAnalysis.ingredientOnlyVerdict === 'UNVERIFIED';
@@ -43,6 +65,10 @@ export const IngredientAuditCard: React.FC<IngredientAuditCardProps> = ({
   const handleTestCustom = async () => {
     if (!customInput.trim()) return;
     setIsTestingCustom(true);
+    const parsedList = customInput
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     try {
       const res = await fetch('/api/check-ingredients', {
         method: 'POST',
@@ -51,16 +77,33 @@ export const IngredientAuditCard: React.FC<IngredientAuditCardProps> = ({
           ingredients: customInput,
           productName,
           category,
+          customRuleset: rulesDataset,
         }),
       });
       if (res.ok) {
-        const data = await res.json();
-        if (data.ingredientAnalysis) {
+        const data = await safeParseJson<{ ingredientAnalysis?: IngredientAnalysis }>(res);
+        if (data?.ingredientAnalysis) {
           setCurrentAnalysis(data.ingredientAnalysis);
+          return;
         }
       }
-    } catch (err) {
-      console.error('Failed to test ingredients:', err);
+      // Offline fallback: evaluate locally against active rules
+      const offlineEval = evaluateIngredientsDeterministically(
+        parsedList,
+        productName,
+        category,
+        rulesDataset
+      );
+      setCurrentAnalysis(offlineEval);
+    } catch {
+      // Network unreachable fallback
+      const offlineEval = evaluateIngredientsDeterministically(
+        parsedList,
+        productName,
+        category,
+        rulesDataset
+      );
+      setCurrentAnalysis(offlineEval);
     } finally {
       setIsTestingCustom(false);
     }

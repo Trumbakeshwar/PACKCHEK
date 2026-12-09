@@ -1,16 +1,21 @@
 import {
   ALLOWED_CATEGORIES,
+  applyCrossDeclarationRules,
   evaluateDeclarationDeterministically,
+  evaluateIngredientsDeterministically,
   extractAllergensFromIngredientsAndText,
   extractFssaiLicenseFromText,
   extractNutritionHighlights,
   findMissingRequiredDeclarations,
+  getActivePenaltyFine,
+  getScheduleIIMinFontHeightMm,
   inferCategoryFromOcrText,
   isConsumableIngredientCategory,
   isExtractedTextPresent,
 } from './scanEngine';
 import { extractGstinFromText } from './gstValidator';
-import { DeclarationItem, InspectionRecord } from '../types/metrology';
+import { DeclarationItem, DynamicRulesDataset, InspectionRecord } from '../types/metrology';
+import { INITIAL_RULES_DATASET } from '../data/rulesData';
 
 export interface RawDeclarationCandidate {
   id: string;
@@ -87,7 +92,7 @@ function normalizeNetQuantityOcrNoise(
 
   // Context-aware digit/letter confusion: e.g. "Net Wt: 709" or "Net Qty 509" where trailing "9" is OCR misread of "g"
   // Only apply if there is NO existing standard unit (g/kg/ml/l/gm/gms/n/u) in the segment
-  const hasExplicitUnit = /\d+(?:\.\d+)?\s*(?:g|gm|gms|grams?|kg|kgs|ml|mls|l|ltr|ltrs|n|u|pcs|pieces|nos)\b/i.test(
+  const hasExplicitUnit = /\d+(?:\.\d+)?\s*(?:litres?|ltrs?|grams?|gms?|kgs?|mls?|mg|kg|ml|g|l|nos|pieces|pcs|n|u)\b/i.test(
     cleaned
   );
   if (!hasExplicitUnit) {
@@ -107,11 +112,13 @@ function normalizeNetQuantityOcrNoise(
     }
   }
 
-  // Normalize spacing between number and standard single-letter SI unit (e.g., "70g" -> "70 g", but preserve "gms" if genuinely printed)
-  cleaned = cleaned.replace(/\b(\d+(?:\.\d+)?)\s*(g|kg|ml|l)\b\.?/gi, (_, num, unit) => {
-    const u = unit.toLowerCase() === 'l' && unit === 'L' ? 'L' : unit.toLowerCase();
-    return `${num} ${u}`;
-  });
+  // Normalize spacing between number and SI unit while preserving case and trailing dots so Rule 12 violations are never masked
+  cleaned = cleaned.replace(
+    /\b(\d+(?:\.\d+)?)\s*(litres?|ltrs?|grams?|gms?|kgs?|mls?|mg|kg|ml|g|l)\b(\.?)/gi,
+    (_, num, unit, dot) => {
+      return `${num} ${unit}${dot || ''}`;
+    }
+  );
 
   return cleaned;
 }
@@ -233,13 +240,13 @@ export function parseLegalMetrologyText(
   // 2. Rule 6(1)(c) & Rule 12: Net Quantity
   let netQtyText: string | null = null;
   const netQtyLabeledRegex =
-    /(?:net\s*(?:wt\.?|weight|qty\.?|quantity|content|contents|vol(?:ume)?)|wt\.?)\s*[:\-\n]?\s*(?:approx\.?\s*)?(\d+(?:[.,Oo]\d+)?\s*(?:g|gm|gms|grams?|kg|kgs|ml|mls|l|ltr|ltrs|n|u|pcs|pieces|nos)?\b|\d{2,3}9\b)/i;
+    /(?:net\s*(?:wt\.?|weight|qty\.?|quantity|content|contents|vol(?:ume)?)|wt\.?)\s*[:\-\n]?\s*(?:approx\.?\s*)?(\d+(?:[.,Oo]\d+)?\s*(?:litres?|ltrs?|grams?|gms?|kgs?|mls?|mg|kg|ml|g|l|nos|pieces|pcs|n|u)\b\.?|\d{2,3}9\b)/i;
   const netQtyLabeledMatch = safeRaw.match(netQtyLabeledRegex);
   if (netQtyLabeledMatch) {
     netQtyText = normalizeNetQuantityOcrNoise(netQtyLabeledMatch[0], normalizations);
   } else {
     const standaloneQtyMatch = singleLineText.match(
-      /\b(\d+(?:\.\d+)?)\s*(g|gm|gms|kg|kgs|ml|mls|l|ltr)\b\.?/i
+      /\b(\d+(?:\.\d+)?)\s*(litres?|ltrs?|grams?|gms?|kgs?|mls?|mg|kg|ml|g|l)\b\.?/i
     );
     if (standaloneQtyMatch) {
       netQtyText = normalizeNetQuantityOcrNoise(standaloneQtyMatch[0], normalizations);
@@ -387,7 +394,7 @@ export function parseLegalMetrologyText(
   // 6. Rule 6(1)(da): Unit Sale Price
   let uspText: string | null = null;
   const uspMatch = singleLineText.match(
-    /(?:u\.?s\.?p\.?|unit\s*sale\s*price)?[:\s]*\(?\s*(?:₹|rs\.?|inr|1nr)\s*[\d.]+\s*\/\s*(?:g|kg|ml|l|piece|unit|n)\s*\)?/i
+    /(?:u\.?s\.?p\.?|unit\s*sale\s*price)?[:\s]*\(?\s*(?:₹|rs\.?|inr|1nr)\s*[\d,]+(?:\.\d+)?\s*(?:\/|\bper\s+)\s*(?:kg|g|mg|ml|l|ltr|ltrs|kgs|gms|mls|piece|unit|n)\b\.?\s*\)?/i
   );
   if (uspMatch) {
     uspText = uspMatch[0].replace(/\b1nr\b/gi, 'INR').trim();
@@ -512,6 +519,10 @@ function buildCanonicalDeclarations(fields: {
   usp: string | null;
   origin: string | null;
 }): RawDeclarationCandidate[] {
+  const schedule2MinMm = getScheduleIIMinFontHeightMm(fields.netQuantity);
+  const standardFieldMinMm = schedule2MinMm ?? 2.0;
+  const prominentFieldMinMm = schedule2MinMm ?? 4.0;
+
   const list: RawDeclarationCandidate[] = [
     {
       id: 'dec-1',
@@ -521,7 +532,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.manufacturer,
       isDetected: Boolean(fields.manufacturer),
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 2.0,
+      minFontSizeRequiredMm: standardFieldMinMm,
       legibilityScore: fields.manufacturer ? 78 : 0,
       boundingBox: null,
     },
@@ -533,7 +544,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.productName,
       isDetected: Boolean(fields.productName),
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 2.0,
+      minFontSizeRequiredMm: standardFieldMinMm,
       legibilityScore: fields.productName ? 80 : 0,
       boundingBox: null,
     },
@@ -545,7 +556,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.netQuantity,
       isDetected: Boolean(fields.netQuantity),
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 4.0,
+      minFontSizeRequiredMm: prominentFieldMinMm,
       legibilityScore: fields.netQuantity ? 82 : 0,
       boundingBox: null,
     },
@@ -557,7 +568,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.dates,
       isDetected: Boolean(fields.dates),
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 2.0,
+      minFontSizeRequiredMm: standardFieldMinMm,
       legibilityScore: fields.dates ? 80 : 0,
       boundingBox: null,
     },
@@ -569,7 +580,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.mrp,
       isDetected: Boolean(fields.mrp),
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 4.0,
+      minFontSizeRequiredMm: prominentFieldMinMm,
       legibilityScore: fields.mrp ? 84 : 0,
       boundingBox: null,
     },
@@ -581,7 +592,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.consumerCare,
       isDetected: Boolean(fields.consumerCare),
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 2.0,
+      minFontSizeRequiredMm: standardFieldMinMm,
       legibilityScore: fields.consumerCare ? 78 : 0,
       boundingBox: null,
     },
@@ -596,7 +607,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.usp,
       isDetected: true,
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 2.0,
+      minFontSizeRequiredMm: standardFieldMinMm,
       legibilityScore: 80,
       boundingBox: null,
     });
@@ -611,7 +622,7 @@ function buildCanonicalDeclarations(fields: {
       extractedText: fields.origin,
       isDetected: true,
       fontSizeMmEstimated: null,
-      minFontSizeRequiredMm: 2.0,
+      minFontSizeRequiredMm: standardFieldMinMm,
       legibilityScore: 82,
       boundingBox: null,
     });
@@ -651,24 +662,56 @@ export function revalidateSingleDeclaration(
 
 export function recalculateInspectionFromDeclarations(
   inspection: InspectionRecord,
-  updatedDeclarations: DeclarationItem[]
+  updatedDeclarations: DeclarationItem[],
+  rulesDataset: DynamicRulesDataset = INITIAL_RULES_DATASET
 ): InspectionRecord {
-  const missingRequiredRules = findMissingRequiredDeclarations(updatedDeclarations);
-  const isIncomplete = updatedDeclarations.length === 0 || missingRequiredRules.length > 0;
+  const crossEvaluatedDeclarations = applyCrossDeclarationRules(updatedDeclarations);
+  const missingRequiredRules = findMissingRequiredDeclarations(crossEvaluatedDeclarations);
+  const isIncomplete =
+    crossEvaluatedDeclarations.length === 0 || missingRequiredRules.length > 0;
 
-  const compliantCount = updatedDeclarations.filter((d) => d.status === 'COMPLIANT').length;
-  const warningsCount = updatedDeclarations.filter((d) => d.status === 'WARNING').length;
-  const declViolations = updatedDeclarations.filter((d) => d.status === 'NON_COMPLIANT').length;
+  const compliantCount = crossEvaluatedDeclarations.filter((d) => d.status === 'COMPLIANT').length;
+  const warningsCount = crossEvaluatedDeclarations.filter((d) => d.status === 'WARNING').length;
+  const declViolations = crossEvaluatedDeclarations.filter(
+    (d) => d.status === 'NON_COMPLIANT'
+  ).length;
 
-  const ingredientViolations = inspection.ingredientAnalysis?.flaggedIngredients?.length || 0;
-  const ingredientFine = inspection.ingredientAnalysis?.totalIngredientFineInr || 0;
+  const recomputedIngredientAnalysis =
+    inspection.ingredientAnalysis && inspection.ingredientAnalysis.declaredIngredients.length > 0
+      ? evaluateIngredientsDeterministically(
+          inspection.ingredientAnalysis.declaredIngredients,
+          inspection.productName,
+          inspection.category,
+          rulesDataset,
+          {
+            rawText: inspection.rawText || null,
+            fssaiLicense: inspection.fssaiLicense || null,
+          }
+        )
+      : inspection.ingredientAnalysis;
+
+  const ingredientViolations = recomputedIngredientAnalysis?.flaggedIngredients?.length || 0;
+  const ingredientFine = recomputedIngredientAnalysis?.totalIngredientFineInr || 0;
   const finalViolations = declViolations + ingredientViolations;
-  const potentialFineInr = (declViolations > 0 ? 25000 : 0) + ingredientFine;
+
+  const hasMrpViolation = crossEvaluatedDeclarations.some(
+    (d) => d.status === 'NON_COMPLIANT' && d.ruleCode.toLowerCase().includes('6(1)(e)')
+  );
+  const sec36FirstFine = getActivePenaltyFine(rulesDataset, 'SEC-36-1', 25000);
+  const sec18MrpFine = getActivePenaltyFine(rulesDataset, 'SEC-18-MRP', sec36FirstFine);
+  const baseFine =
+    declViolations > 0
+      ? hasMrpViolation
+        ? Math.max(sec36FirstFine, sec18MrpFine)
+        : sec36FirstFine
+      : 0;
+  const potentialFineInr = baseFine + ingredientFine;
 
   if (isIncomplete) {
     return {
       ...inspection,
-      declarations: updatedDeclarations,
+      declarations: crossEvaluatedDeclarations,
+      ingredientAnalysis: recomputedIngredientAnalysis,
       missingRequiredRules,
       packagingScore: null,
       complianceScore: null,
@@ -676,20 +719,25 @@ export function recalculateInspectionFromDeclarations(
       warningsCount,
       verdict: 'INCOMPLETE',
       potentialFineInr,
+      rulesVersionApplied: rulesDataset.version,
+      rulesSyncedAtApplied: rulesDataset.lastSyncedAt,
       source: 'MANUAL',
       analysedAt: new Date().toISOString(),
     };
   }
 
-  const total = updatedDeclarations.length;
+  const total = crossEvaluatedDeclarations.length;
   const packagingScore = Math.round(((compliantCount + warningsCount * 0.5) / total) * 100);
   let compositeScore = packagingScore;
-  if (inspection.ingredientAnalysis?.hasIllegalOrBannedIngredient) {
-    compositeScore = Math.min(packagingScore, inspection.ingredientAnalysis.ingredientLegalityScore);
+  if (recomputedIngredientAnalysis?.hasIllegalOrBannedIngredient) {
+    compositeScore = Math.min(
+      packagingScore,
+      recomputedIngredientAnalysis.ingredientLegalityScore
+    );
   }
 
   const verdict: InspectionRecord['verdict'] =
-    finalViolations > 0 || inspection.ingredientAnalysis?.hasIllegalOrBannedIngredient
+    finalViolations > 0 || recomputedIngredientAnalysis?.hasIllegalOrBannedIngredient
       ? 'SERIOUS_VIOLATION'
       : warningsCount > 0
       ? 'MINOR_NON_COMPLIANCE'
@@ -697,7 +745,8 @@ export function recalculateInspectionFromDeclarations(
 
   return {
     ...inspection,
-    declarations: updatedDeclarations,
+    declarations: crossEvaluatedDeclarations,
+    ingredientAnalysis: recomputedIngredientAnalysis,
     missingRequiredRules: [],
     packagingScore,
     complianceScore: compositeScore,
@@ -705,6 +754,8 @@ export function recalculateInspectionFromDeclarations(
     warningsCount,
     verdict,
     potentialFineInr,
+    rulesVersionApplied: rulesDataset.version,
+    rulesSyncedAtApplied: rulesDataset.lastSyncedAt,
     source: 'MANUAL',
     analysedAt: new Date().toISOString(),
   };

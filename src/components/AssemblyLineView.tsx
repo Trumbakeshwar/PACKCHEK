@@ -81,6 +81,8 @@ import {
 import type { VisionWorkerRequest, VisionWorkerResponse } from '../workers/qrVisionWorker';
 import { LiveInspectionDetailPanel } from './LiveInspectionDetailPanel';
 import { useToast } from './ToastProvider';
+import { compressCanvasToPayloadCap } from '../utils/imageTelemetry';
+import { extractApiErrorMessage, safeParseJson } from '../utils/safeFetchJson';
 
 interface AssemblyLineViewProps {
   addonEnabled: boolean;
@@ -559,10 +561,10 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
   useEffect(() => {
     isMountedRef.current = true;
     fetch('/api/conveyor/bridge-config', { credentials: 'include' })
-      .then((r) => (r.ok ? r.json() : null))
+      .then(async (r) => (r.ok ? await safeParseJson(r) : null))
       .then((cfg) => {
         if (isMountedRef.current && cfg) {
-          setServerBridgeStatus(cfg);
+          setServerBridgeStatus(cfg as any);
         }
       })
       .catch(() => {});
@@ -867,10 +869,10 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
                 payload,
               }),
             });
-            const data = await resp.json().catch(() => ({}));
+            const data = await safeParseJson<Record<string, any>>(resp);
             if (!resp.ok || data?.deliveryMode === 'FAILED' || data?.deliveryMode === 'NOT_CONFIGURED') {
               logEntry.deliveryMode = 'FAILED';
-              logEntry.errorNote = data?.error || data?.reason || `HTTP ${resp.status}`;
+              logEntry.errorNote = extractApiErrorMessage(resp, data, `HTTP ${resp.status}`);
             }
           } catch (err: any) {
             logEntry.deliveryMode = 'FAILED';
@@ -981,10 +983,10 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
           return;
         }
 
-        const data = await res.json().catch(() => ({}));
+        const data = await safeParseJson<Record<string, any>>(res);
         if (!isMountedRef.current) return;
 
-        if (res.ok && data.inspection) {
+        if (res.ok && data?.inspection) {
           onSyncInspectionToApp(data.inspection, data.activity, escalate);
           setConveyorEvents((prev) =>
             prev.map((ev) =>
@@ -1005,7 +1007,7 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
           );
         } else {
           setSyncNotice(
-            data?.error || `Sync returned HTTP ${res.status}. Please retry.`
+            extractApiErrorMessage(res, data, `Sync returned HTTP ${res.status}. Please retry.`)
           );
         }
       } finally {
@@ -1056,12 +1058,8 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
         if (!renderSourceToScratchCanvas(scratch, media, srcW, srcH, 1280)) return null;
         let roiCropDataUrl: string | null = null;
         if (roiCanvas && renderSourceToScratchCanvas(roiCanvas, media, srcW, srcH, 1280, labelCropBox)) {
-          try {
-            const url = roiCanvas.toDataURL('image/jpeg', 0.92);
-            if (url.startsWith('data:image')) roiCropDataUrl = url;
-          } catch {
-            roiCropDataUrl = null;
-          }
+          const url = compressCanvasToPayloadCap(roiCanvas);
+          if (url.startsWith('data:image')) roiCropDataUrl = url;
         }
         return { captureCanvas: scratch, roiCropDataUrl };
       };
@@ -1365,13 +1363,13 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
         // Lazy JPEG encoding only after cooldown/deduplication confirms this frame will be evaluated
         const rawSnap =
           captureCanvas.width > 0 && captureCanvas.height > 0
-            ? captureCanvas.toDataURL('image/jpeg', 0.9)
+            ? compressCanvasToPayloadCap(captureCanvas)
             : '';
         const snapshotDataUrl = rawSnap.startsWith('data:image') ? rawSnap : '';
 
-        // Initial GS1 lookup for product hints (strictly scoped to decoded QR on THIS frame)
+        // Initial GS1 lookup for product hints (skip external call for offline/forced dataset sims)
         let gs1Validation: Gs1ValidationResult | null = null;
-        if (decoded) {
+        if (decoded && !forcedDatasetRecord) {
           try {
             const gs1Res = await fetch('/api/gs1/verify', {
               method: 'POST',
@@ -1380,10 +1378,12 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
               body: JSON.stringify({ rawCode: decoded.rawText }),
             });
             if (gs1Res.ok) {
-              const gs1Json = await gs1Res.json().catch(() => null);
+              const gs1Json = await safeParseJson<Record<string, any>>(gs1Res);
               gs1Validation =
                 gs1Json?.validation ??
-                (gs1Json && typeof gs1Json.extractedGtin === 'string' ? gs1Json : null);
+                (gs1Json && typeof gs1Json.extractedGtin === 'string'
+                  ? (gs1Json as unknown as Gs1ValidationResult)
+                  : null);
             }
           } catch {
             // Optional when offline
@@ -1451,7 +1451,7 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
                   },
                 }),
               });
-              const aiJson = await aiRes.json().catch(() => ({}));
+              const aiJson = await safeParseJson<Record<string, any>>(aiRes);
               if (aiRes.ok && aiJson?.inspection) {
                 aiInspection = {
                   ...aiJson.inspection,
@@ -1479,7 +1479,7 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
                       }),
                     });
                     if (reverify.ok) {
-                      const revJson = await reverify.json().catch(() => null);
+                      const revJson = await safeParseJson<Record<string, any>>(reverify);
                       if (revJson?.validation) gs1Validation = revJson.validation;
                     }
                   } catch {
@@ -1487,10 +1487,11 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
                   }
                 }
               } else {
-                aiAnalysisError =
-                  aiJson?.reason ||
-                  aiJson?.error ||
-                  `Label Vision AI returned HTTP ${aiRes.status}`;
+                aiAnalysisError = extractApiErrorMessage(
+                  aiRes,
+                  aiJson,
+                  `Label Vision AI returned HTTP ${aiRes.status}`
+                );
               }
             } catch (err: any) {
               aiAnalysisError = err?.message || 'Network error reaching /api/scan';
@@ -1901,8 +1902,8 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
           );
         }
 
-        // Auto-escalate critical violations to backend persistence when enabled
-        if (autoEscalateCritical && evalResult.outcome === 'LM_PCR_VIOLATION') {
+        // Auto-escalate critical violations to backend persistence when enabled (skipped for simulated dataset runs)
+        if (autoEscalateCritical && evalResult.outcome === 'LM_PCR_VIOLATION' && !forcedDatasetRecord) {
           handleSyncToRepository(eventItem, true);
         }
       } finally {
@@ -2427,9 +2428,9 @@ export const AssemblyLineView: React.FC<AssemblyLineViewProps> = ({
           },
         }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await safeParseJson<Record<string, any>>(res);
       if (!isMountedRef.current) return;
-      if (res.ok && data.inspection) {
+      if (res.ok && data?.inspection) {
         const mergedRecord: InspectionRecord = {
           ...data.inspection,
           sourceMode: data.sourceMode ?? data.inspection.sourceMode,
