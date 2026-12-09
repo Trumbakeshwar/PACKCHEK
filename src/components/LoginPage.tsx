@@ -12,6 +12,7 @@ import {
   ASSEMBLY_LINE_STATIONS,
   QcStationSession,
 } from '../utils/qcSession';
+import { safeParseJson } from '../utils/safeFetchJson';
 
 interface LoginPageProps {
   activeSession: QcStationSession | null;
@@ -61,7 +62,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         credentials: 'include',
         body: JSON.stringify({ email: identifier, password: passcode }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await safeParseJson<Record<string, any>>(res);
 
       if (res.ok && data?.user) {
         const session: QcStationSession = {

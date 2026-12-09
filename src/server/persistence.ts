@@ -420,8 +420,12 @@ export class NeonRestPersistenceStore implements PersistenceStore {
       signal: AbortSignal.timeout(5000),
     });
     if (!resp.ok) return this.fallback.loadInspections();
-    const rows = (await resp.json()) as Array<{ payload: InspectionRecord }>;
-    return rows.length > 0 ? rows.map((r) => r.payload) : this.fallback.loadInspections();
+    try {
+      const rows = (await resp.json()) as Array<{ payload: InspectionRecord }>;
+      return rows.length > 0 ? rows.map((r) => r.payload) : this.fallback.loadInspections();
+    } catch {
+      return this.fallback.loadInspections();
+    }
   }
 
   async saveInspection(record: InspectionRecord): Promise<void> {
@@ -453,8 +457,12 @@ export class NeonRestPersistenceStore implements PersistenceStore {
       signal: AbortSignal.timeout(5000),
     });
     if (!resp.ok) return this.fallback.loadActivities();
-    const rows = (await resp.json()) as Array<{ payload: ActivityEvent }>;
-    return rows.length > 0 ? rows.map((r) => r.payload) : this.fallback.loadActivities();
+    try {
+      const rows = (await resp.json()) as Array<{ payload: ActivityEvent }>;
+      return rows.length > 0 ? rows.map((r) => r.payload) : this.fallback.loadActivities();
+    } catch {
+      return this.fallback.loadActivities();
+    }
   }
 
   async saveActivity(activity: ActivityEvent): Promise<void> {
@@ -482,8 +490,12 @@ export class NeonRestPersistenceStore implements PersistenceStore {
       signal: AbortSignal.timeout(5000),
     });
     if (!resp.ok) return this.fallback.loadRulesDataset();
-    const rows = (await resp.json()) as Array<{ payload: DynamicRulesDataset }>;
-    return rows[0]?.payload || null;
+    try {
+      const rows = (await resp.json()) as Array<{ payload: DynamicRulesDataset }>;
+      return rows[0]?.payload || null;
+    } catch {
+      return this.fallback.loadRulesDataset();
+    }
   }
 
   async saveRulesDataset(dataset: DynamicRulesDataset): Promise<void> {
