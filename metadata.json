@@ -1,0 +1,6 @@
+{
+  "name": "Legal Metrology Compliance Inspector",
+  "description": "Automated scanning, mandatory declaration verification, font analysis, and violation alert system under Legal Metrology (Packaged Commodities) Rules, 2011.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
